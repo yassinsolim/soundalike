@@ -14,8 +14,10 @@ Use it inside Spotify, in your browser, or on your phone.
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Spicetify extension](https://img.shields.io/badge/Spicetify-extension-1DB954?logo=spotify&logoColor=white)](integrations/spicetify/README.md)
 [![Web app](https://img.shields.io/badge/web%20app-soundalike.yassin.app-8B5CF6)](https://soundalike.yassin.app)
+[![iPhone app on the App Store](https://img.shields.io/badge/App%20Store-iPhone%20app-0D96F6?logo=apple&logoColor=white)](https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407)
 
 [**Try the web app**](https://soundalike.yassin.app) ·
+[**Get the iPhone app**](https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407) ·
 [Install in Spotify](integrations/spicetify/README.md) ·
 [Help evaluate matches](https://soundalike.yassin.app/evaluate) ·
 [Report a bug](https://github.com/yassinsolim/soundalike/issues/new?labels=bug&title=Bug%3A%20) ·
@@ -129,10 +131,9 @@ not ask you to sign in and it has no Spotify credentials in it. It reads the
 public page for the track you shared and searches the same catalog as the
 website.
 
-To install the iPhone app, open
-[testflight.apple.com/join/ug22f7Jg](https://testflight.apple.com/join/ug22f7Jg)
-on the iPhone: it installs Apple's TestFlight app and then Soundalike, with no
-sign-up. It has also been sent to the App Store for review. The Android apps are
+The iPhone app is free on the App Store:
+[Soundalike: Find Similar Songs](https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407)
+(iOS 26 or later; no account, no ads, no tracking). The Android apps are
 not on Google Play yet. To build and run any of them yourself, see the
 [iPhone guide](ios/README.md), the [Android guide](android/README.md) and the
 [mobile guide](mobile/README.md).

@@ -619,7 +619,7 @@ test("home page has one any-song search bar and no library promo or size line", 
     page.document.querySelectorAll(".promos a").map((link) => link.getAttribute("href")),
     [
       "https://github.com/yassinsolim/soundalike/tree/main/integrations/spicetify",
-      "https://testflight.apple.com/join/ug22f7Jg",
+      "https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407",
       "/evaluate",
     ],
   );
