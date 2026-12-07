@@ -4,6 +4,9 @@ Native Swift/SwiftUI app (iOS 26+) with a Share Extension and Control Center con
 It replaces the Expo app in `../mobile` and keeps its bundle id (`app.yassin.soundalike`),
 App Store Connect record and app group.
 
+On the App Store:
+[Soundalike: Find Similar Songs](https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407).
+
 | Target | Bundle id | What it does |
 |---|---|---|
 | `Soundalike` | `app.yassin.soundalike` | Search, recognise a song (ShazamKit), current Apple Music song, results, Apple Music Play Next / Play all / Save playlist, App Intents and Siri phrases |

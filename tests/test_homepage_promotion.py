@@ -73,7 +73,7 @@ def test_homepage_promotes_spicetify_iphone_app_and_evaluator():
         attrs for text, attrs in links.items() if "Help improve the model" in text
     )
     iphone = next(attrs for text, attrs in links.items() if "Get the iPhone app" in text)
-    assert iphone["href"] == "https://testflight.apple.com/join/ug22f7Jg"
+    assert iphone["href"] == "https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407"
     assert iphone["target"] == "_blank"
     assert "noopener" in iphone["rel"].split()
     assert "Spicetify extension" in next(
