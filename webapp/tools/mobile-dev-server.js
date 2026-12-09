@@ -23,6 +23,8 @@ const pages = new Map([
   ["/", ["../index.html", "text/html; charset=utf-8"]],
   ["/search.js", ["../search.js", "text/javascript; charset=utf-8"]],
   ["/clip-tap.js", ["../clip-tap.js", "text/javascript; charset=utf-8"]],
+  ["/vendor/lame/WasmMediaEncoder.min.js", ["../vendor/lame/WasmMediaEncoder.min.js", "text/javascript; charset=utf-8"]],
+  ["/vendor/lame/mp3.wasm", ["../vendor/lame/mp3.wasm", "application/wasm"]],
   ["/find", ["../find/index.html", "text/html; charset=utf-8"]],
   ["/find/", ["../find/index.html", "text/html; charset=utf-8"]],
 ]);

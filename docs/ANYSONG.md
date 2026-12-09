@@ -580,8 +580,14 @@ parameter (400 or 404) is asked once more without it.
     - **A file of the song** (chosen or dropped; decoded in the page with WebAudio, never uploaded).
 
     Either gives a timeline of the whole capture or file with the same span (10, 15 or 20 seconds, moved by the
-    second) and "Play this part". Apply renders only the span to one channel at 24 kHz, brings it to full scale
-    (the sound model hears level), and sends it as a 16-bit WAV (0.5 to 1 MB) with
+    second) and "Play this part". Apply renders only the span as two channels at 44.1 kHz and encodes it the way
+    the catalog's own audio was encoded (LAME MP3, 128 kbit/s constant, joint stereo; LAME 3.100 as WebAssembly,
+    vendored in [`webapp/vendor/lame`](../webapp/vendor/lame)): the sound model hears that encode, and without the
+    pass a clip from another source finds its own song first 22 % of the time instead of 97 % (`ENCODE_REPORT.md`
+    in the anysong-lab, 2026-12-08; measured on Apple previews, not on tab captures). The pass needs both channels
+    and the treble, so files decode at 44.1 kHz stereo (longer than half an hour is refused) and the tab capture
+    keeps both channels. The result is decoded again, brought to one channel at 24 kHz and full scale (the sound
+    model hears level), and sent as a 16-bit WAV (0.5 to 1.5 MB) with
     `POST /api/anysong/excerpt?id=<seed>`: the clip replaces the preview as the audio, while the song, its artist,
     language and links stay the seed's. The chip reads "Matching your clip (0:00–0:20 of your capture) · whole
     preview"; the language and Audio only switches send the same clip again. A clip is never in a link (the

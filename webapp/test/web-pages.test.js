@@ -1645,10 +1645,13 @@ const CLIP_ADVERT_KEY = "soundalike:excerpt:v1";
 const CLIP_RATE = 8000;
 
 // WebAudio as far as the page uses it: every file decodes to `seconds` of a
-// steady level of 0.25, and every render is kept in `rendered`.
-function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false } = {}) {
+// steady level of 0.25, and every render is kept in `rendered`. The MP3
+// encoder (LAME as WebAssembly, loaded by index.html in a page) is a fake that
+// keeps what it is configured with and fed in `encoded`.
+function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false, encoder = true } = {}) {
   const rendered = [];
   const played = [];
+  const encoded = { created: [], configured: [], fed: [] };
   const buffer = (length, rate, fill) => {
     const data = new Float32Array(length).fill(fill);
     return { length, sampleRate: rate, duration: length / rate, getChannelData: () => data };
@@ -1682,7 +1685,8 @@ function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false } = {})
     }
   }
   class OfflineAudioContext {
-    constructor(_channels, length, rate) {
+    constructor(channels, length, rate) {
+      this.channels = channels;
       this.length = length;
       this.rate = rate;
       this.destination = {};
@@ -1696,11 +1700,30 @@ function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false } = {})
       };
     }
     async startRendering() {
-      rendered.push({ rate: this.rate, span: this.span });
+      rendered.push({ rate: this.rate, channels: this.channels, span: this.span });
       return buffer(this.length, this.rate, level);
     }
   }
-  return { globals: { AudioContext, OfflineAudioContext, Blob }, rendered, played, AudioContext };
+  const WasmMediaEncoder = {
+    createEncoder: async (mime, wasm) => {
+      encoded.created.push([mime, wasm]);
+      return {
+        configure: (options) => encoded.configured.push(options),
+        encode: (channels) => {
+          encoded.fed.push(channels.map((channel) => channel.length));
+          return new Uint8Array([1, 2, 3]);
+        },
+        finalize: () => new Uint8Array([4]),
+      };
+    },
+  };
+  return {
+    globals: { AudioContext, OfflineAudioContext, Blob, ...(encoder ? { WasmMediaEncoder } : {}) },
+    rendered,
+    played,
+    encoded,
+    AudioContext,
+  };
 }
 
 function clipBody(params, { known = true, lang } = {}) {
@@ -1825,8 +1848,15 @@ test("any part of the song: a file is cut in the browser and only the picked spa
   const before = shown(page).dataset.id;
   page.document.querySelector("#part-apply").click();
   await waitFor(() => posts.length === 1 && shown(page) && shown(page).dataset.id !== before);
-  // Only the span is rendered and sent: 20 s, mono, 24 kHz, 16 bits, at full scale.
-  assert.deepEqual(audio.rendered, [{ rate: 24000, span: [5, 20] }]);
+  // Only the span is cut and sent: 20 s, through the catalog's own encode (MP3, 128 kbit/s, both
+  // channels at 44.1 kHz, fed to the encoder as 20 s of each), then as mono, 24 kHz, 16 bits, at full scale.
+  assert.deepEqual(audio.rendered, [
+    { rate: 44100, channels: 2, span: [5, 20] },
+    { rate: 24000, channels: 1, span: [0, 20] },
+  ]);
+  assert.deepEqual(audio.encoded.created, [["audio/mpeg", "/vendor/lame/mp3.wasm"]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(audio.encoded.configured)), [{ sampleRate: 44100, channels: 2, bitrate: 128 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(audio.encoded.fed.flat())), Array(2 * 20).fill(44100));
   assert.equal(posts[0].init.method, "POST");
   assert.equal(posts[0].init.headers["Content-Type"], "audio/wav");
   assert.deepEqual(await wavOf(posts[0]),
@@ -2009,7 +2039,9 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   assert.equal(page.document.querySelector("#clip-stop").hidden, false);
   // Six blocks of five seconds arrive from the worklet.
   for (let block = 0; block < 6; block += 1) {
-    share.taps[0].port.onmessage({ data: new Float32Array(5 * CLIP_RATE).fill(0.1) });
+    share.taps[0].port.onmessage({
+      data: [new Float32Array(5 * CLIP_RATE).fill(0.1), new Float32Array(5 * CLIP_RATE).fill(0.1)],
+    });
   }
   await waitFor(() => page.document.querySelector("#part-span"));
   assert.equal(share.stopped, 3);
@@ -2018,10 +2050,52 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   key(page, "End");
   page.document.querySelector("#part-apply").click();
   await waitFor(() => posts.length === 1);
-  assert.deepEqual(audio.rendered, [{ rate: 24000, span: [15, 15] }]);
+  assert.deepEqual(audio.rendered, [
+    { rate: 44100, channels: 2, span: [15, 15] },
+    { rate: 24000, channels: 1, span: [0, 15] },
+  ]);
   assert.equal(posts[0].params.get("id"), String(AMANGA_ID));
   await waitFor(() => page.text("#part-chip") === "Matching your clip (0:15–0:30 of your capture) · whole preview");
   assert.deepEqual(page.errors, []);
+});
+
+test("without the MP3 encoder no clip is sent, and the page says so", async () => {
+  const { page, posts } = loadClips({ audio: fakeWebAudio({ encoder: false }) });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  sourceButtons(page)[1].click();
+  await chooseFile(page);
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => /encoder could not be loaded/.test(page.text("#clip-status")));
+  assert.equal(posts.length, 0);
+  assert.equal(page.document.querySelector("#part-apply").disabled, false);
+});
+
+test("the tab-capture worklet hands over both channels, and a mono source as two equal ones", () => {
+  let processor;
+  const sent = [];
+  vm.runInNewContext(read("../clip-tap.js"), {
+    AudioWorkletProcessor: class {
+      constructor() {
+        this.port = { postMessage: (message) => sent.push(message) };
+      }
+    },
+    registerProcessor: (_name, type) => {
+      processor = new type();
+    },
+  });
+  const left = Float32Array.of(0.1, 0.2);
+  const right = Float32Array.of(-0.3, -0.4);
+  assert.equal(processor.process([[left, right]]), true);
+  assert.deepEqual(Array.from(sent[0][0]), Array.from(left).map(Math.fround));
+  assert.deepEqual(Array.from(sent[0][1]), Array.from(right).map(Math.fround));
+  // What is handed on is a copy: the browser reuses its own input blocks.
+  assert.notEqual(sent[0][0].buffer, left.buffer);
+  assert.equal(processor.process([[left]]), true);
+  assert.deepEqual(Array.from(sent[1][0]), Array.from(sent[1][1]));
+  assert.notEqual(sent[1][0].buffer, sent[1][1].buffer);
+  assert.equal(processor.process([[]]), true);
+  assert.equal(sent.length, 2);
 });
 
 test("a share without sound, or with silence, says what to do instead of matching", async () => {
@@ -2044,7 +2118,7 @@ test("a share without sound, or with silence, says what to do instead of matchin
   second.page.document.querySelector("#clip-capture").click();
   await waitFor(() => quiet.taps.length === 1);
   for (let block = 0; block < 4; block += 1) {
-    quiet.taps[0].port.onmessage({ data: new Float32Array(5 * CLIP_RATE) });
+    quiet.taps[0].port.onmessage({ data: [new Float32Array(5 * CLIP_RATE), new Float32Array(5 * CLIP_RATE)] });
   }
   await waitFor(() => /^Almost nothing/.test(second.page.text("#clip-status")));
   assert.equal(second.page.text("#clip-status"),
