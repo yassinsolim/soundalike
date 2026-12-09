@@ -14,7 +14,9 @@
   const ID_RE = /^[1-9][0-9]{0,15}$/;
   const suggestDelayMs = 220;
   const maxCacheEntries = 64;
-  const bestMatchesTimeoutMs = 30000;
+  // An excerpt can take about 45 s at worst (two engine waits of 20 s), so the
+  // page must wait longer than the 30 s a whole-song match needs.
+  const bestMatchesTimeoutMs = 60000;
   const bestMatchesRetries = 3;
   const bestMatchesPolicy = "main-consensus-v4";
   // Audio only asks for lists without the listener ranker (scene=0).
@@ -84,6 +86,9 @@
   const clipDefaultSeconds = 15;
   const clipCaptureSeconds = [10, 20, 30];
   const clipFileLimitBytes = 400 * 1024 * 1024;
+  // Decoded audio is held in memory, so a file's length is gated too: about
+  // 0.7 GB for an hour at 24 kHz stereo, and longer files are refused.
+  const clipFileMaxSeconds = 3600;
   const clipSourceLabels = {
     preview: "The 30-second preview",
     tab: "Any part, from YouTube or another tab",
@@ -160,6 +165,7 @@
   let clipNode = null;
   let clipCapture = null;
   let clipContext = null;
+  let clipDecodeContext = null;
 
   class RequestError extends Error {
     // clip: the request sent a clip of the listener's own audio.
@@ -1569,6 +1575,20 @@
     return clipContext;
   }
 
+  // Files decode at 24 kHz, the rate the engine hears, so a long file costs
+  // about half the memory it would at the device rate. Where the constructor
+  // ignores the rate this falls back to the shared context.
+  function decodeContext() {
+    if (!clipDecodeContext) {
+      try {
+        clipDecodeContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+      } catch {
+        clipDecodeContext = audioContext();
+      }
+    }
+    return clipDecodeContext;
+  }
+
   // Says something in the open source's status line, unless the panel moved on.
   function clipSay(body, text) {
     const status = document.querySelector("#clip-status");
@@ -1616,9 +1636,13 @@
     clipSay(body, "Opening the file…");
     let buffer;
     try {
-      buffer = await audioContext().decodeAudioData(await file.arrayBuffer());
+      buffer = await decodeContext().decodeAudioData(await file.arrayBuffer());
     } catch {
       clipSay(body, "Your browser could not read that file as audio. Try an MP3, M4A, FLAC or WAV.");
+      return;
+    }
+    if (buffer.duration > clipFileMaxSeconds) {
+      clipSay(body, `That file is too long to open here (${Math.round(buffer.duration / 60)} minutes).`);
       return;
     }
     if (document.querySelector("#part-body") === body) bufferPicker(picked, body, buffer, "file");
@@ -1925,6 +1949,8 @@
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
         systemAudio: "include",
         selfBrowserSurface: "exclude",
+        // Preselect "Tabs": the capture wants the tab's sound, not a screen.
+        displaySurface: "browser",
       });
     } catch {
       clipSay(body, "Nothing was shared.");
