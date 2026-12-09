@@ -70,21 +70,47 @@ fun PartControl(
     player: PreviewPlayer,
     /** Reload the list for this part; null for the whole preview. */
     onMatch: (Part?) -> Unit,
+    /** Reload the list for this span of the whole song, cut by the server from a recording of it. */
+    onMatchSong: (Part) -> Unit,
+    /** The song's length from the part service; null when it cannot cut parts of this song. */
+    songLength: suspend () -> Int?,
     /** The picker was opened: the list brings it into view. */
     onOpened: () -> Unit,
 ) {
     val seed = results.seed
     val matched = results.part
+    val matchedSong = results.songPart
     // Another song or another matched part starts over: closed, from the part that is matched.
     // The name is part of the saved-state key because the list keeps an item's saved state
     // while it is away (during a reload), and would hand the old song's picker to the new one.
-    val owner = "${seed.title}|${seed.artist}|${matched?.wire}"
+    val owner = "${seed.title}|${seed.artist}|${matched?.wire}|${matchedSong?.wire}"
     var open by rememberSaveable(key = "part-open:$owner") { mutableStateOf(false) }
-    val initial = (matched ?: Parts.DEFAULT).let { Parts.fit(it.start.toDouble(), it.end.toDouble(), limits) }
-    var start by rememberSaveable(key = "part-start:$owner") { mutableIntStateOf(initial.start) }
-    var end by rememberSaveable(key = "part-end:$owner") { mutableIntStateOf(initial.end) }
+    var song by rememberSaveable(key = "part-song:$owner") { mutableStateOf(matchedSong != null) }
+    // 0 until the part service has told the song's length.
+    var total by rememberSaveable(key = "part-total:$owner") { mutableIntStateOf(0) }
+    var unavailable by rememberSaveable(key = "part-unavailable:$owner") { mutableStateOf(false) }
+    val initial = (matchedSong ?: matched ?: Parts.DEFAULT).let { Parts.fit(it.start.toDouble(), it.end.toDouble(), limits) }
+    var start by rememberSaveable(key = "part-start:$owner") { mutableIntStateOf(matchedSong?.start ?: initial.start) }
+    var end by rememberSaveable(key = "part-end:$owner") { mutableIntStateOf(matchedSong?.end ?: initial.end) }
     val draft = Part(start, end)
+    val wholeSong = song && total > 0
+    val active = if (wholeSong) Parts.songLimits(total) else limits
     LaunchedEffect(open) { if (open) onOpened() }
+    LaunchedEffect(open, song) {
+        if (open && song && total == 0 && !unavailable) {
+            val seconds = songLength()
+            if (seconds == null) {
+                unavailable = true
+                song = false
+            } else {
+                total = seconds
+                val fitted = if (matchedSong != null) Parts.fit(matchedSong.start.toDouble(), matchedSong.end.toDouble(), Parts.songLimits(seconds))
+                else Parts.fit((seconds - 15) / 3.0, (seconds - 15) / 3.0 + 15, Parts.songLimits(seconds))
+                start = fitted.start
+                end = fitted.end
+            }
+        }
+    }
     val partBusy = player.playingId == PreviewPlayer.PART_ID || player.loadingId == PreviewPlayer.PART_ID
 
     fun change(part: Part) {
@@ -94,13 +120,26 @@ fun PartControl(
         end = part.end
     }
 
+    fun choose(wholeSongChoice: Boolean) {
+        if (song == wholeSongChoice) return
+        if (partBusy) player.stop()
+        song = wholeSongChoice
+        val fitted = when {
+            !wholeSongChoice -> Parts.fit((matched ?: Parts.DEFAULT).start.toDouble(), (matched ?: Parts.DEFAULT).end.toDouble(), limits)
+            total > 0 -> Parts.fit((total - 15) / 3.0, (total - 15) / 3.0 + 15, Parts.songLimits(total))
+            else -> draft // set once the length is known
+        }
+        start = fitted.start
+        end = fitted.end
+    }
+
     if (!open) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (matched == null) {
+            if (matched == null && matchedSong == null) {
                 OutlinedButton(onClick = { open = true }) {
                     Text("Match a part")
                     Spacer(Modifier.width(8.dp))
@@ -109,7 +148,7 @@ fun PartControl(
             } else {
                 AssistChip(
                     onClick = { open = true },
-                    label = { Text("Matching ${Parts.label(matched, limits)}") },
+                    label = { Text("Matching ${if (matchedSong != null) Parts.label(matchedSong, Parts.songLimits(0)) else Parts.label(matched!!, limits)}") },
                 )
                 TextButton(onClick = { onMatch(null) }) { Text("Whole preview") }
             }
@@ -125,66 +164,83 @@ fun PartControl(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        if (seed.deezerId != null && !unavailable) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !song, onClick = { choose(false) }, label = { Text("The preview") })
+                FilterChip(selected = song, onClick = { choose(true) }, label = { Text("Any part of the whole song") })
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Beta()
             Text(
-                "Soundalike hears a 30-second preview. Pick the part of it you care about.",
+                when {
+                    unavailable -> "Parts of the whole song aren't available right now. Pick the part of the 30-second preview you care about."
+                    song -> "Pick the part of the whole song. Soundalike finds a recording, checks it is the preview's, and matches that part; nothing is stored."
+                    else -> "Soundalike hears a 30-second preview. Pick the part of it you care about."
+                },
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
             )
         }
-        PartTrack(limits, draft, player.partPosition, ::change)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            val base = limits.songOffsetSeconds ?: 0.0
-            for (second in 0..limits.previewSeconds step 10) {
-                Text(Parts.clock(base + second), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+        if (song && total == 0) {
+            Text("Loading the song's length…", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        } else {
+            PartTrack(active, draft, if (wholeSong) null else player.partPosition, ::change)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                val base = active.songOffsetSeconds ?: 0.0
+                val ticks = if (wholeSong) (0..4).map { active.previewSeconds * it / 4 } else (0..active.previewSeconds step 10).toList()
+                for (second in ticks) {
+                    Text(Parts.clock(base + second), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                }
             }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                Parts.label(draft, limits),
-                Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            TextButton(
-                onClick = { change(Parts.move(draft, (draft.start - Parts.STEP_SECONDS).toDouble(), limits)) },
-                enabled = draft.start > 0,
-                modifier = Modifier.semantics { contentDescription = "Move the part 5 seconds earlier" },
-            ) { Text("−5 s") }
-            TextButton(
-                onClick = { change(Parts.move(draft, (draft.start + Parts.STEP_SECONDS).toDouble(), limits)) },
-                enabled = draft.end < limits.previewSeconds,
-                modifier = Modifier.semantics { contentDescription = "Move the part 5 seconds later" },
-            ) { Text("+5 s") }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-            for (length in limits.lengths) {
-                FilterChip(
-                    selected = draft.length == length,
-                    onClick = { change(Parts.withLength(draft, length, limits)) },
-                    label = { Text("$length s") },
-                )
-            }
-            OutlinedButton(onClick = { player.togglePart(seed, draft) }, enabled = seed.deezerId != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    when {
-                        player.playingId == PreviewPlayer.PART_ID -> "Stop"
-                        player.loadingId == PreviewPlayer.PART_ID -> "Loading…"
-                        else -> "Play this part"
-                    }
+                    Parts.label(draft, active),
+                    Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                TextButton(
+                    onClick = { change(Parts.move(draft, (draft.start - Parts.STEP_SECONDS).toDouble(), active)) },
+                    enabled = draft.start > 0,
+                    modifier = Modifier.semantics { contentDescription = "Move the part 5 seconds earlier" },
+                ) { Text("−5 s") }
+                TextButton(
+                    onClick = { change(Parts.move(draft, (draft.start + Parts.STEP_SECONDS).toDouble(), active)) },
+                    enabled = draft.end < active.previewSeconds,
+                    modifier = Modifier.semantics { contentDescription = "Move the part 5 seconds later" },
+                ) { Text("+5 s") }
             }
-            Button(
-                onClick = {
-                    open = false // also when the server answers for the whole preview after all
-                    onMatch(draft)
-                },
-                enabled = draft != matched,
-            ) { Text("Apply") }
-            TextButton(onClick = {
-                if (partBusy) player.stop()
-                open = false
-            }) { Text("Cancel") }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                for (length in active.lengths) {
+                    FilterChip(
+                        selected = draft.length == length,
+                        onClick = { change(Parts.withLength(draft, length, active)) },
+                        label = { Text("$length s") },
+                    )
+                }
+                if (!wholeSong) {
+                    OutlinedButton(onClick = { player.togglePart(seed, draft) }, enabled = seed.deezerId != null) {
+                        Text(
+                            when {
+                                player.playingId == PreviewPlayer.PART_ID -> "Stop"
+                                player.loadingId == PreviewPlayer.PART_ID -> "Loading…"
+                                else -> "Play this part"
+                            }
+                        )
+                    }
+                }
+                Button(
+                    onClick = {
+                        open = false // also when the server answers for the whole preview after all
+                        if (wholeSong) onMatchSong(draft) else onMatch(draft)
+                    },
+                    enabled = draft != (if (wholeSong) matchedSong else matched),
+                ) { Text("Apply") }
+                TextButton(onClick = {
+                    if (partBusy) player.stop()
+                    open = false
+                }) { Text("Cancel") }
+            }
         }
-        if (limits.songOffsetSeconds != null) {
+        if (!wholeSong && limits.songOffsetSeconds != null) {
             Text(
                 "Song times assume the preview sits where previews usually do; in a few songs it is elsewhere.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,

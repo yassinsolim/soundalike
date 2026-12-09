@@ -561,6 +561,12 @@ parameter (400 or 404) is asked once more without it.
   reloads the lists. A chip ("Matching 0:58–1:13 of the song · whole preview") leads back. The part is in the
   share link (`#id=<id>&tab=<tab>&part=<start>-<end>`, also as `/?id=…&part=…`) and in the request, so each part
   has its own cached answer. A newly picked song always starts from its whole preview.
+  - **Any part of the whole song (all clients).** `GET /api/anysong/part?id=<Deezer id>&start=&end=[&k&lang&scene&dedupe]`
+    (10 to 30 s of the song) is answered by the part service on the media host: it finds a recording (the music
+    library first, then YouTube through yt-dlp), requires that it contains the catalog preview (correlation of at
+    least 0.5, else 404), cuts the part, applies the catalog's MP3 pass, and has the engine match it. It answers like
+    `similar` plus a `fetch` field (`source` is `library` or `youtube`); `info=1` gives the song's length for a
+    timeline. Limits: 6 parts a minute per listener, 2 at once, recordings up to 20 minutes. About 5 to 9 s.
   - **Any part of the song (website only).** The preview is all Soundalike holds, so any other part has to come
     from audio the listener is playing or has. When the answer on screen also has `query.parts.excerpt`
     (`{min_s, max_s, max_bytes}`: an engine with `--excerpts`), the panel gets a row of sources after "The
@@ -597,10 +603,13 @@ parameter (400 or 404) is asked once more without it.
     Listeners also play, no share link, and a clip the server names as a catalog song takes that song as its
     seed. Firefox and Safari share no tab audio, so they get the file source only; a browser without WebAudio
     gets neither.
-- **Spotify extension** (runtime 2.16.0): the same control in the page's header, drawn with the theme's colours.
-  The page plays no previews, so "Play this part" plays the song in Spotify from about where the part starts and
-  pauses when it is over. Saved lists are kept per part (`…:part:<start>-<end>` in the cache id), and nothing is
-  remembered from one search to the next.
+- **Spotify extension** (runtime 2.16.0; the whole-song choice needs the next runtime): the same control in the
+  page's header, drawn with the theme's colours. A second choice, **Any part of the whole song**, uses the part
+  service ([`services/part-fetch`](../services/part-fetch/README.md)): its timeline is the song's length
+  (`?info=1`), Apply asks `GET /api/anysong/part?id&start&end`, saved lists are kept per span
+  (`…:song:<start>-<end>`). The page plays no previews, so "Play this part" plays the song in Spotify from about
+  where the part starts and pauses when it is over (preview parts only). Saved lists are kept per part
+  (`…:part:<start>-<end>` in the cache id), and nothing is remembered from one search to the next.
 - **Phones**: `/api/mobile/similar` takes `part=` and reports `query.part` and `query.parts`
   ([Mobile API](#mobile-api)).
   - **`/find` page** ([`webapp/find/index.html`](../webapp/find/index.html)): it has the control in its own inline
@@ -619,7 +628,8 @@ parameter (400 or 404) is asked once more without it.
     preview and Apply reloads the list; a chip ("Matching 0:58–1:08 of the song", then "Whole preview") leads back.
     Song times are used when the server gives the preview's place or the song is known to be 90 s or longer. The
     part stays while the player moves on to other songs and ends when another song's list is loaded.
-  - The iPhone app has no control yet.
+  - **Android app**: also has Any part of the whole song (see its README). The iPhone app has no control yet; the
+    hub request for it is agent-hub #454.
 - **Which lists follow.** Best matches, Listeners also play and Melody match are read from the one answer, so all
   three follow the part; Listeners also play still starts from the whole song's listeners. The extension's Sounds
   like list (local companion or the older hosted library) always uses the whole song.

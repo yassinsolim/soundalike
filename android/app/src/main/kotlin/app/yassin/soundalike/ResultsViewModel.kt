@@ -153,21 +153,42 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
         }
         job?.cancel()
         player.stop()
-        run(seed, part, again)
+        run(seed, part, ask = again)
     }
 
     /** The part asked for last, for [retry]. */
     private var asked: Part? = null
+    private var askedSong: Part? = null
 
-    private fun run(seed: Seed?, part: Part?, ask: suspend (Part?) -> SoundalikeResults) {
+    /**
+     * Matches a span of the whole song (10 to 30 seconds) of the song on screen: the server cuts it from a
+     * recording it finds. A song the server gave no id for cannot be cut.
+     */
+    fun matchSongPart(span: Part) {
+        val again = ask ?: return
+        val seed = (state as? ResultsState.Loaded)?.results?.seed ?: return
+        if (seed.deezerId == null) return
+        job?.cancel()
+        player.stop()
+        run(seed, null, span, again)
+    }
+
+    /** The length of the song on screen in seconds, from the part service; null when it can't cut this song. */
+    suspend fun songLength(): Int? {
+        val seed = (state as? ResultsState.Loaded)?.results?.seed ?: return null
+        return seed.deezerId?.let { app.client().songLength(it) }
+    }
+
+    private fun run(seed: Seed?, part: Part?, song: Part? = null, ask: suspend (Part?) -> SoundalikeResults) {
         val sameSong = this.ask === ask
         this.ask = ask
         asked = part
-        state = ResultsState.Loading(seed, part)
+        askedSong = song
+        state = ResultsState.Loading(seed, song ?: part)
         job = viewModelScope.launch {
             val started = SystemClock.elapsedRealtime()
             try {
-                val results = ask(part)
+                val results = if (song != null && seed?.deezerId != null) app.client().songPart(seed, seed.deezerId!!, song) else ask(part)
                 app.history.add(results.seed)
                 if (!sameSong) {
                     followed = NowPlaying.read(app)?.takeIf {
@@ -175,7 +196,8 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
                     }?.key
                 }
                 state = ResultsState.Loaded(results)
-                val what = results.part?.let { "part ${it.wire}" } ?: if (part != null) "whole preview (part ${part.wire} not taken)" else "whole preview"
+                val what = results.songPart?.let { "song part ${it.wire}" } ?: results.part?.let { "part ${it.wire}" }
+                    ?: if (part != null) "whole preview (part ${part.wire} not taken)" else "whole preview"
                 app.lastAnswer = "${results.matches.size} results from the ${results.route} route in ${SystemClock.elapsedRealtime() - started} ms, $what"
                 Log.i("Soundalike", app.lastAnswer!!)
             } catch (error: SoundalikeError) {
@@ -187,7 +209,7 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
     /** Asks again for what failed: the same song and, when a part was asked for, the same part. */
     fun retry() {
         val again = ask
-        if (again != null) run((state as? ResultsState.Failed)?.seed, asked, again) else request?.let(::load)
+        if (again != null) run((state as? ResultsState.Failed)?.seed, asked, askedSong, again) else request?.let(::load)
     }
 
     private fun targetFor(source: MusicSource?): MusicSource =
