@@ -29,7 +29,8 @@ import numpy as np
 from scipy import signal
 
 USER_AGENT = "Mozilla/5.0 Soundalike-part-fetch/1.0"
-MAX_TRACK_SECONDS = 3600
+# Verification runs an FFT over the whole recording at 8 kHz in float64, so memory grows with its length.
+MAX_TRACK_SECONDS = 1200
 MIN_PART_SECONDS, MAX_PART_SECONDS = 10, 30
 CACHE_SECONDS = 3600
 NEW_SOURCES_PER_HOUR = 40
@@ -107,7 +108,11 @@ def encode_part(source: Path, start: float, end: float, output: Path) -> dict:
         # Both channels at full bandwidth first; LAME at its default quality, constant 128 kbit/s.
         ffmpeg("-y", "-i", str(source), "-ss", str(start), "-t", str(end - start), "-map", "0:a:0", "-vn",
                "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", str(passed))
-        ffmpeg("-y", "-i", str(passed), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(wav))
+        # The MP3 round trip can leave a few samples over (a 25 s part came out 600,006 of 600,000 samples with
+        # ffmpeg 7.1): pad or trim to the exact count, so the check below and the engine's 30 s limit hold.
+        samples = round((end - start) * 24000)
+        ffmpeg("-y", "-i", str(passed), "-af", f"aresample=24000,apad=whole_len={samples},atrim=end_sample={samples}",
+               "-ac", "1", "-c:a", "pcm_s16le", str(wav))
         actual = probe(wav)
         if abs(actual["duration"] - (end - start)) > 1 / 24000:
             raise ValueError("decoded excerpt duration differs from requested part")
@@ -241,7 +246,8 @@ def resolve(query: str, preview: np.ndarray, cache: Path, duration: float | None
             try:
                 path = cached_download(cache, "navidrome:" + navidrome.url + ":" + song["id"],
                                        lambda tmp, song=song: navidrome.download(song["id"], tmp))
-                return verify(path, {"source": "navidrome", "id": song["id"], "title": song.get("title")})
+                # Not the library's id or title: an answer must not tell anyone what the library holds.
+                return verify(path, {"source": "library"})
             except (ValueError, OSError, urllib.error.URLError) as exc:
                 rejected.append({"source": "navidrome", "id": song["id"], "reason": str(exc)[:200]})
     import yt_dlp

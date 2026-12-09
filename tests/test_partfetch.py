@@ -228,3 +228,21 @@ def test_a_client_can_ask_for_the_songs_length_before_offering_a_timeline(tmp_pa
     with pytest.raises(PartError) as err:
         svc3.part("id=5&info=1", "burst")
     assert err.value.status == 429
+
+
+def test_info_asks_deezer_once_for_a_song_within_ten_minutes(tmp_path):
+    asked = []
+    svc, _ = service(tmp_path, lookup=lambda i: asked.append(i) or _track(duration=215))
+    for _ in range(5):
+        svc.part("id=5&info=1", "c")
+    assert asked == [5]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("length", [10, 25, 28.5, 30])
+def test_a_part_is_exactly_its_length_in_samples(tmp_path, length):
+    import soundfile as sf
+    source, out = tmp_path / "s.wav", tmp_path / "o.wav"
+    sf.write(source, np.random.default_rng(2).normal(0, 0.05, size=(44100 * 60, 2)).astype("float32"), 44100)
+    partfetch.encode_part(source, 5, 5 + length, out)
+    assert sf.info(out).frames == round(length * 24000)

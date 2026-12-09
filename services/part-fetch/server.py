@@ -7,8 +7,8 @@ more key, ``fetch``: where the recording came from and how it was verified. Opti
 and ``scene`` are the engine's own. A recording that cannot be verified against the catalog's preview is
 refused (404): a wrong recording would be matched as if it were the song.
 
-    python server.py --host 192.168.1.40 --port 8791 --cache /var/cache/soundalike-part-fetch \\
-        --engine http://192.168.1.47:8790
+    python server.py --host <host> --port 8791 --cache /var/cache/soundalike-part-fetch \\
+        --engine http://<engine>:8790
 """
 from __future__ import annotations
 
@@ -87,6 +87,7 @@ class Service:
         self.info_limiter = Limiter(30, 10, clock)
         self.active = threading.BoundedSemaphore(max_active)
         self.make, self.opener, self.clock, self.lookup = make, opener, clock, lookup
+        self.tracks: dict[int, tuple[float, dict]] = {}
         # The recording that verified for a song, so its next part skips the searches (while its audio is cached).
         self.choices: dict[int, tuple[float, Path, dict]] = {}
         self.lock = threading.Lock()
@@ -107,6 +108,20 @@ class Service:
 
         return find
 
+    def _track(self, track_id: int) -> dict:
+        """Deezer's record of a track, kept ten minutes so a busy page doesn't spend the engine's Deezer budget."""
+        now = self.clock()
+        with self.lock:
+            kept = self.tracks.get(track_id)
+        if kept and now - kept[0] < 600:
+            return kept[1]
+        track = self.lookup(track_id)
+        with self.lock:
+            self.tracks[track_id] = (now, track)
+            if len(self.tracks) > 512:
+                self.tracks.pop(next(iter(self.tracks)))
+        return track
+
     def part(self, query: str, client: str, forwarded_for: str | None = None) -> tuple[int, dict]:
         params = urllib.parse.parse_qs(query, max_num_fields=12)
         track_id = int(_number(params, "id", 1, SEED_MAX)) if "id" in params else None
@@ -116,7 +131,7 @@ class Service:
             # What a client needs to offer a timeline: the song's names and length (Deezer's), nothing is fetched.
             if not self.info_limiter.allow(client):
                 raise PartError(429, "too many requests")
-            track = self.lookup(track_id)
+            track = self._track(track_id)
             duration = track.get("duration")
             if not isinstance(duration, int) or duration <= 0 or not track.get("title"):
                 raise PartError(404, "the song's length is unknown")
@@ -209,7 +224,7 @@ def main(argv=None) -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8791)
     p.add_argument("--cache", type=Path, required=True, help="where whole recordings are kept for an hour")
-    p.add_argument("--engine", required=True, help="the engine's address, e.g. http://192.168.1.47:8790")
+    p.add_argument("--engine", required=True, help="the engine's address, e.g. http://<engine>:8790")
     p.add_argument("--per-min", type=float, default=6, help="parts a minute for one listener")
     p.add_argument("--max-active", type=int, default=2, help="parts prepared at once")
     p.add_argument("--client-ip-header", default=None, help="trusted proxy header with the listener's address")

@@ -9,9 +9,15 @@ User=partfetch
 Group=partfetch
 EnvironmentFile=/etc/soundalike/part-fetch.env
 WorkingDirectory=/opt/soundalike-part-fetch
-ExecStart=/opt/soundalike-part-fetch/venv/bin/python server.py --host 192.168.1.40 --port 8791 \
-  --cache /var/cache/soundalike-part-fetch --engine http://192.168.1.47:8790 \
+# PART_FETCH_HOST (this host's LAN address) and PART_FETCH_ENGINE (the engine's URL) are set in the env file above,
+# like the engine unit's ANYSONG_HOST, so no address is kept in the repository.
+ExecStart=/opt/soundalike-part-fetch/venv/bin/python server.py --host ${PART_FETCH_HOST} --port 8791 \
+  --cache /var/cache/soundalike-part-fetch --engine ${PART_FETCH_ENGINE} --cors-origin "*" \
   --client-ip-header CF-Connecting-IP --per-min 6 --max-active 2
+# Root-only password file, handed over as a systemd credential: the service user cannot read it itself.
+LoadCredential=navidrome-password:/etc/soundalike/part-fetch.navidrome-password
+Environment=NAVIDROME_PASSWORD_FILE=%d/navidrome-password
+Environment=XDG_CACHE_HOME=/var/cache/soundalike-part-fetch/xdg
 Restart=on-failure
 RestartSec=5
 CacheDirectory=soundalike-part-fetch

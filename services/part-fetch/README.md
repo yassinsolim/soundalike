@@ -23,10 +23,9 @@ the clip the first time, 0.5 s for later parts of the same song, 3.5 s in the en
 - One engine slot at a time: the engine takes one clip at once, so a busy engine answers 503.
 - Copyright and the terms of the sources are the owner's decision (YouTube downloads need yt-dlp, which breaks
   from time to time and is updated with `pip install -U yt-dlp`).
-- Not verified: behaviour on CT 400 itself (written and tested on a Windows PC against the live engine and the
-  tailnet route to the library), and Navidrome over `127.0.0.1:4533` on the host.
+- Deployed on the library host; ffmpeg 7.1 needs the exact-length trim in `encode_part`.
 
-## Run (CT 400, next to the library)
+## Run (next to the library)
 
 ```
 apt install ffmpeg python3-venv
@@ -41,13 +40,24 @@ unprivileged user with a cache in `/var/cache/soundalike-part-fetch`. The librar
 ```
 NAVIDROME_URL=http://127.0.0.1:4533
 NAVIDROME_USER=soundalike-pilot
-NAVIDROME_PASSWORD_FILE=/etc/soundalike/part-fetch.navidrome-password
+PART_FETCH_HOST=<this host's LAN address>
+PART_FETCH_ENGINE=http://<engine host>:8790
 ```
 
-The service listens on the LAN address of CT 400 (`--host 192.168.1.40 --port 8791`); CT 400's firewall must
-allow that port from CT 408 only. Caddy (CT 408) routes `/api/anysong/part` to it, with
+The password is a separate root-only file, `/etc/soundalike/part-fetch.navidrome-password`; the unit passes it with
+`LoadCredential` because the service user cannot read root-only files itself. `--cors-origin "*"` lets the Spotify
+extension (a page on Spotify's origin) call the service; the answers are not cached (`no-store`).
+
+The service listens on the LAN address of its host (port 8791); the host's firewall must allow that port from the
+web proxy only, and the engine host's firewall must admit this host on the engine's port (the service calls the
+engine directly). The proxy routes `/api/anysong/part` to it, with
 `--client-ip-header CF-Connecting-IP` so the limits are per listener, and no `request_buffers` (the request has no
 body). Cloudflare waits up to 100 s; a part takes under 10 s.
 
-Check: `curl http://192.168.1.40:8791/healthz`, then
-`curl 'http://192.168.1.40:8791/api/anysong/part?id=3400077541&start=100&end=125&k=5'` (200 with `fetch.source`).
+Limits worth knowing: recordings are limited to 20 minutes because verification holds the whole recording in memory
+at 8 kHz (about 0.5 GB at the limit; the unit allows 2 GiB). Answers say `"source": "library"` or `"youtube"` and
+never name a library song. yt-dlp without a JavaScript runtime works but logs a deprecation warning; Deno 2.3+ with
+`yt-dlp[default]` is the supported setup. Without yt-dlp installed, a song that is not in the library answers 500.
+
+Check: `curl http://<host>:8791/healthz`, then
+`curl 'http://<host>:8791/api/anysong/part?id=3400077541&start=100&end=125&k=5'` (200 with `fetch.source`).
