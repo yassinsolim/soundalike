@@ -97,6 +97,7 @@
   const clipLameWasm = "/vendor/lame/mp3.wasm";
   const clipSourceLabels = {
     preview: "The 30-second preview",
+    song: "Any part of the whole song",
     tab: "Any part, from YouTube or another tab",
     file: "A file of the song",
   };
@@ -623,6 +624,12 @@
     const params = new URLSearchParams({ k: "20", lang: picked.lang });
     if (picked.seed.id) params.set("id", String(picked.seed.id));
     if (picked.audioOnly) params.set("scene", "0");
+    // A part of the whole song is cut by the server from its own recording; a clip is sent.
+    const span = picked.clip.span;
+    if (span) {
+      params.set("start", String(span[0]));
+      params.set("end", String(span[1]));
+    }
     for (let attempt = 0; ; attempt += 1) {
       const requestController = new AbortController();
       const timeout = window.setTimeout(
@@ -632,12 +639,14 @@
       let response;
       let body = {};
       try {
-        response = await fetch(`/api/anysong/excerpt?${params}`, {
-          method: "POST",
-          headers: { "Content-Type": "audio/wav" },
-          body: picked.clip.blob,
-          signal: requestController.signal,
-        });
+        response = await (span
+          ? fetch(`/api/anysong/part?${params}`, { signal: requestController.signal })
+          : fetch(`/api/anysong/excerpt?${params}`, {
+              method: "POST",
+              headers: { "Content-Type": "audio/wav" },
+              body: picked.clip.blob,
+              signal: requestController.signal,
+            }));
         try {
           body = await response.json();
         } catch {}
@@ -652,8 +661,8 @@
         continue;
       }
       if (!response.ok || !body.ok) {
-        // A server that stopped taking clips: the entry goes away.
-        if (response.status === 404 && !/track/.test(body.error || "")) noteClipAdvert(null, true);
+        // A server that stopped taking clips: the entry goes away (not for a song whose recording is missing).
+        if (!span && response.status === 404 && !/track/.test(body.error || "")) noteClipAdvert(null, true);
         throw new RequestError(response.status, body.error || "", true);
       }
       return body;
@@ -670,6 +679,9 @@
     const status = error.status;
     const message = error.message || "";
     const said = message ? `${message.charAt(0).toUpperCase()}${message.slice(1)}.` : "";
+    if (status === 404 && /recording|preview|length/.test(message)) {
+      return "We couldn't find a recording of this song to cut that part from. Try a file or a tab instead.";
+    }
     if (status === 404) {
       return /track/.test(message)
         ? "We couldn't find that song on Deezer."
@@ -1403,11 +1415,14 @@
       partLimits(picked) ? "preview" : "",
       clips && canCaptureTab() ? "tab" : "",
       clips ? "file" : "",
+      clips && picked.seed.id ? "song" : "",
     ].filter(Boolean);
   }
 
   const clipLabel = (source, start, end) =>
-    `${clock(start)}–${clock(end)} of your ${source === "file" ? "file" : "capture"}`;
+    `${clock(start)}–${clock(end)} of ${
+      source === "song" ? "the song" : `your ${source === "file" ? "file" : "capture"}`
+    }`;
 
   // The chip under the seed card while a part or a clip is matched, and the
   // button that opens the picker: shown only when the server's answer offers
@@ -1420,7 +1435,9 @@
     open.hidden = !sources.length;
     if (!sources.length) closePartPanel();
     const label = picked.clip
-      ? `your clip (${picked.clip.label})`
+      ? picked.clip.source === "song"
+        ? picked.clip.label
+        : `your clip (${picked.clip.label})`
       : picked.part
         ? spanLabel(picked, picked.part)
         : "";
@@ -1501,6 +1518,7 @@
     });
     const body = document.querySelector("#part-body");
     if (source === "preview") previewSource(picked, body);
+    else if (source === "song") songSource(picked, body);
     else if (source === "file") fileSource(picked, body);
     else tabSource(picked, body);
   }
@@ -1523,11 +1541,14 @@
   // The span's drag, keys, length buttons, Play, Apply and Cancel.
   function wirePicker(picked, body) {
     document.querySelector("#part-apply").onclick = () =>
-      partDraft.buffer
-        ? applyClip(picked)
-        : applyPart(picked, [partDraft.start, partDraft.end]);
+      partDraft.song
+        ? applySong(picked)
+        : partDraft.buffer
+          ? applyClip(picked)
+          : applyPart(picked, [partDraft.start, partDraft.end]);
     document.querySelector("#part-cancel").onclick = closePartPanel;
-    document.querySelector("#part-play").onclick = () => playPart(picked);
+    const play = document.querySelector("#part-play");
+    if (play) play.onclick = () => playPart(picked);
     body.querySelectorAll(".part-lengths button").forEach(button => {
       button.onclick = () =>
         moveDraft(partDraft.start, partDraft.start + Number(button.dataset.length));
@@ -1544,6 +1565,56 @@
     // takes the next tap (on Apply, say) as the tap that stops it.
     track.addEventListener("touchmove", event => event.preventDefault(), { passive: false });
     showDraft();
+  }
+
+  // Any part of the whole song, cut by the server from a recording it finds (the Spotify extension and the
+  // apps use the same route). The timeline is the song's length, which the server knows.
+  async function songSource(picked, body) {
+    body.innerHTML =
+      '<p class="part-intro"><span class="beta">New · beta</span> Pick any part of the whole song. ' +
+      "Soundalike finds a recording of it, checks it is the same recording as the preview, and matches that part.</p>" +
+      '<p class="clip-status" id="clip-status" role="status">Looking up the song…</p>' +
+      '<div class="part-controls"><button type="button" id="part-cancel">Cancel</button></div>';
+    document.querySelector("#part-cancel").onclick = closePartPanel;
+    let info = null;
+    try {
+      const response = await fetch(`/api/anysong/part?id=${encodeURIComponent(picked.seed.id)}&info=1`);
+      info = await response.json();
+      if (!response.ok || !info.ok) info = null;
+    } catch {
+      info = null;
+    }
+    if (document.querySelector("#part-body") !== body) return;
+    const clips = clipLimits(picked);
+    const total = info ? Math.floor(Number(info.duration)) : 0;
+    const min = Math.max(clips ? clips.min : 10, Math.ceil(Number(info && info.min_s) || 10));
+    if (!info || !clips || !(total >= min)) {
+      clipSay(body, "We can't cut parts from this song's recording right now. Try a file or a tab instead.");
+      return;
+    }
+    const limits = {
+      total,
+      min,
+      max: Math.min(clips.max, Math.floor(Number(info.max_s) || 30), total),
+      step: 1,
+    };
+    const length = Math.min(limits.max, Math.max(limits.min, clipDefaultSeconds));
+    const [start, end] = fitSpan((total - length) / 3, (total - length) / 3 + length, limits);
+    partDraft = { picked, limits, start, end, peaks: null, source: "song", song: true };
+    const lengths = [];
+    for (let seconds = limits.min; seconds <= limits.max; seconds += partStepSeconds) {
+      lengths.push(seconds);
+    }
+    const ticks = [0, 1, 2, 3, 4].map(quarter => clock((quarter * total) / 4));
+    body.innerHTML =
+      '<p class="part-intro"><span class="beta">New · beta</span> This is the whole song. Drag the part to match.</p>' +
+      trackHtml("Part of the whole song to match", ticks) +
+      `<div class="part-controls">${lengthsHtml(lengths, "Length of the part")}` +
+      '<button type="button" class="save" id="part-apply">Apply</button>' +
+      '<button type="button" id="part-cancel">Cancel</button></div>' +
+      '<p class="clip-status" id="clip-status" role="status"></p>' +
+      `<p class="part-note">Soundalike fetches a recording to cut this part from; nothing is stored. ${esc(clipWhoNote(picked))} ${esc(partKeysNote)}</p>`;
+    wirePicker(picked, body);
   }
 
   function previewSource(picked, body) {
@@ -1840,6 +1911,22 @@
       currentKey = targetKey({ id: picked.seed.id });
       writeHash(picked.seed.id, false, null);
     }
+    reloadBest(picked);
+  }
+
+  // Apply for a part of the whole song: nothing is cut here, the server cuts it from a recording it finds.
+  function applySong(picked) {
+    const draft = partDraft;
+    if (!draft || !draft.song || !picked.seed.id) return;
+    picked.clip = {
+      span: [draft.start, draft.end],
+      source: "song",
+      label: clipLabel("song", draft.start, draft.end),
+    };
+    picked.part = null;
+    closePartPanel();
+    currentKey = targetKey({ id: picked.seed.id });
+    writeHash(picked.seed.id, false, null);
     reloadBest(picked);
   }
 
@@ -2147,7 +2234,7 @@
     if (!partDraft || !span) return;
     const { picked, limits, start, end } = partDraft;
     const label = `${
-      partDraft.buffer ? clipLabel(partDraft.source, start, end) : spanLabel(picked, [start, end])
+      partDraft.buffer || partDraft.song ? clipLabel(partDraft.source, start, end) : spanLabel(picked, [start, end])
     } · ${end - start} s`;
     span.style.left = `${(100 * start) / limits.total}%`;
     span.style.width = `${(100 * (end - start)) / limits.total}%`;
@@ -2159,7 +2246,7 @@
       button.setAttribute("aria-pressed", String(Number(button.dataset.length) === end - start));
     });
     const same =
-      !partDraft.buffer && picked.part && picked.part[0] === start && picked.part[1] === end;
+      !partDraft.buffer && !partDraft.song && picked.part && picked.part[0] === start && picked.part[1] === end;
     document.querySelector("#part-apply").disabled = Boolean(same);
     drawWave();
   }

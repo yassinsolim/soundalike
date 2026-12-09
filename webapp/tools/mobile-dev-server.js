@@ -13,6 +13,9 @@ import { DEFAULT_ENGINE_URL } from "../server/mobile.js";
 
 const port = Number(process.argv[2] || 8799);
 const engine = String(process.env.SOUNDALIKE_ENGINE_URL || DEFAULT_ENGINE_URL).replace(/\/+$/, "");
+// A part of the whole song (GET /api/anysong/part) is answered by the part-fetch service (services/part-fetch);
+// point SOUNDALIKE_PART_URL at it, e.g. http://127.0.0.1:8791 (without it the route is a 404, as before).
+const partService = String(process.env.SOUNDALIKE_PART_URL || "").replace(/\/+$/, "");
 const site = JSON.parse(readFileSync(new URL("../site.json", import.meta.url), "utf8"));
 const rewrites = new Map(
   site.rewrites
@@ -57,6 +60,10 @@ createServer(async (request, response) => {
     return response.end(readFileSync(new URL(page[0], import.meta.url)));
   }
   try {
+    if (url.pathname === "/api/anysong/part" && partService) {
+      const answer = await fetch(`${partService}${url.pathname}${url.search}`);
+      return sendJson(response, answer.status, await answer.text());
+    }
     if (url.pathname.startsWith("/api/anysong/")) {
       // A clip of the listener's audio (POST /api/anysong/excerpt) goes on with its body.
       const chunks = [];

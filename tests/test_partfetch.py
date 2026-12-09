@@ -212,3 +212,19 @@ def test_the_recording_that_verified_serves_the_next_part_without_searching(tmp_
     audio.unlink()  # gone from the cache: found again
     svc.part("id=5&start=100&end=120", "c")
     assert len(searches) == 2
+
+
+def test_a_client_can_ask_for_the_songs_length_before_offering_a_timeline(tmp_path):
+    svc, made = service(tmp_path, lookup=lambda i: _track(duration=215))
+    status, body = svc.part("id=5&info=1", "c")
+    assert (status, body) == (200, {"ok": True, "duration": 215, "min_s": 10, "max_s": 30}) and not made
+    svc2, _ = service(tmp_path, lookup=lambda i: _track(duration=0))
+    with pytest.raises(PartError) as err:
+        svc2.part("id=5&info=1", "c")
+    assert err.value.status == 404
+    svc3, _ = service(tmp_path, lookup=lambda i: _track())
+    for _ in range(10):
+        svc3.part("id=5&info=1", "burst")
+    with pytest.raises(PartError) as err:
+        svc3.part("id=5&info=1", "burst")
+    assert err.value.status == 429

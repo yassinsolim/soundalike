@@ -80,11 +80,13 @@ def engine_params(params: dict) -> dict[str, str]:
 
 class Service:
     def __init__(self, engine: str, cache: Path, navidrome, per_min: float = 6, max_active: int = 2,
-                 make=partfetch.make_part, opener=urllib.request.urlopen, clock=time.monotonic):
+                 make=partfetch.make_part, opener=urllib.request.urlopen, clock=time.monotonic,
+                 lookup=partfetch.deezer_track):
         self.engine, self.cache, self.navidrome = engine.rstrip("/"), Path(cache), navidrome
         self.limiter = Limiter(per_min, max(2, int(per_min // 3)), clock)
+        self.info_limiter = Limiter(30, 10, clock)
         self.active = threading.BoundedSemaphore(max_active)
-        self.make, self.opener, self.clock = make, opener, clock
+        self.make, self.opener, self.clock, self.lookup = make, opener, clock, lookup
         # The recording that verified for a song, so its next part skips the searches (while its audio is cached).
         self.choices: dict[int, tuple[float, Path, dict]] = {}
         self.lock = threading.Lock()
@@ -110,6 +112,16 @@ class Service:
         track_id = int(_number(params, "id", 1, SEED_MAX)) if "id" in params else None
         if track_id is None:
             raise PartError(400, "id must be a Deezer track id")
+        if params.get("info") == ["1"]:
+            # What a client needs to offer a timeline: the song's names and length (Deezer's), nothing is fetched.
+            if not self.info_limiter.allow(client):
+                raise PartError(429, "too many requests")
+            track = self.lookup(track_id)
+            duration = track.get("duration")
+            if not isinstance(duration, int) or duration <= 0 or not track.get("title"):
+                raise PartError(404, "the song's length is unknown")
+            return 200, {"ok": True, "duration": duration, "min_s": partfetch.MIN_PART_SECONDS,
+                         "max_s": partfetch.MAX_PART_SECONDS}
         start, end = _number(params, "start", 0, partfetch.MAX_TRACK_SECONDS), \
             _number(params, "end", 0, partfetch.MAX_TRACK_SECONDS)
         options = engine_params(params)
