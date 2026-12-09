@@ -905,7 +905,8 @@ crawled ones, served with the catalog tiers and samples' stage 1 in fp16 (`--hal
 2026-11-22 (v12) `index/current` is the 1,109,024-song index with the whitened sonic channel and the v12 tables
 listed below. The service is
 [`deploy/homelab/soundalike-anysong.service`](../deploy/homelab/soundalike-anysong.service) (user `anysong`,
-`MemoryMax=14G` since v12, 6G before; enabled at boot; startup loads and warms the models and index). Before v12
+`MemoryMax=24G` since the tables are resident (2026-12), 14G since v12, 6G before; enabled at boot; startup loads and
+warms the models and index). Before v12
 the process itself used about 4 GB of RAM; the rest of the cap is page cache for the memory-mapped windows, which
 the kernel trims.
 
@@ -924,6 +925,17 @@ Measured on the RTX 5080 with the process capped at 8 GB (`--vram-cap-gb 8`), St
 holds about 5.3 GB of host memory (0.4 GB of it page-locked buffers). Every request reads 8.1 GB from the file
 cache (`samples/proj.npy`, `sonic/proj.npy`, `sonic/full.npy`, `heads/h4.emb.npy`), so the container needs room
 to keep those cached: 16 GB with `MemoryMax=14G`. If they fall out of the cache every request waits for the disk.
+
+**Resident host tables.** On a ZFS host those reads go through the host's ARC, which every guest shares, not the
+container's page cache, so no `MemoryMax` keeps them cached. Measured on 2026-12-09, 20 uncached requests on the
+2070 SUPER each read 0.4 to 2.6 GB of their 8.5 GB from the NVMe (median 1.2 GB; engine time median 3.2 s).
+`--resident-host-tables GB` reads the host tables and the streamed consensus windows once at start into the
+process's own memory, page-locked for CUDA (`cudaHostRegister`: the system never swaps them out and the copies to the
+card read them directly), up to that many GB in all, and keeps at least `--resident-reserve-gb` (default 2 GB) of
+memory available after each table. A table that does not fit or fails to load streams as before; `/healthz` lists
+both under `resident_host_tables`. The blocks, and so every list, are the same. The unit holds the four tables
+(8.5 GB) with `--resident-host-tables 9`, `MemoryMax=24G`, in a 26 GB container; without the flag (or with 0) the
+service streams as before.
 
 One directory holds everything of an index, with fixed names (the unit's flags point into `index/current`):
 `melody/`, `samples/`, `sonic/` (index_build / index_whiten output), `heads/h2.*` and `heads/h4.*`,

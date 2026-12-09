@@ -2552,6 +2552,8 @@ def test_consensus_body_is_computed_once_per_seed_from_the_searches_base_scores(
     (["--host-tables", "head"], "needs --blend-head"),
     (["--host-tables", "sonic"], "needs a built sonic index"),
     (["--consensus-windows", "stream"], "need --consensus-model"),
+    (["--resident-host-tables", "9"], "--resident-host-tables needs --host-tables or --consensus-windows stream"),
+    (["--resident-host-tables", "-1"], "cannot be negative"),
 ])
 def test_homelab_profile_flags_are_checked_before_anything_loads(tmp_path, capsys, flags, message):
     pytest.importorskip("torch")  # main imports it before it reads the flags
@@ -2565,6 +2567,18 @@ def test_health_names_the_tables_kept_in_host_memory(tmp_path):
     assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["host_tables"] == []
     engine.host_tables = ["samples", "sonic", "head"]
     assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["host_tables"] == ["samples", "sonic", "head"]
+
+
+def test_health_reports_the_resident_host_tables_when_the_mode_is_on(tmp_path):
+    engine = FakeEngine()
+    assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["resident_host_tables"] is None
+
+    class Record:  # what serve.resident_host_tables returns
+        def info(self):
+            return {"budget_gb": 9.0, "gb": 8.52, "tables": [{"table": "sonic/full.npy"}], "streamed": []}
+
+    engine.resident = Record()
+    assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["resident_host_tables"]["gb"] == 8.52
 
 
 # ---------------------------------------------------------------- a part of the preview, and excerpts of own audio

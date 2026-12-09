@@ -338,3 +338,154 @@ def test_host_table_reads_with_preadv_where_the_system_has_it(tmp_path, monkeypa
     os.close(table.fd)
     del table
     gc.collect()
+
+
+@pytest.fixture
+def resident():
+    """Switches resident host tables on with a budget (nothing kept free by default) and off after the test."""
+    yield lambda budget=10**9, reserve=0: serve.resident_host_tables(budget, reserve)
+    serve.resident_host_tables(0)
+
+
+@pytest.mark.parametrize("threads", [0, 2])
+def test_resident_host_table_gives_the_blocks_and_rows_of_its_file(tmp_path, monkeypatch, resident, threads):
+    data = np.arange(37 * 2 * 3, dtype=np.int16).reshape(37, 2, 3)
+    np.save(tmp_path / "t.npy", data)
+    record = resident()
+    table = serve.HostTable(tmp_path / "t.npy", "cpu", rows=8, threads=threads)
+    assert table.resident and record.used == data.nbytes and record.streamed == []
+    assert [(t["table"], t["page_locked"]) for t in record.info()["tables"]] == [(f"{tmp_path.name}/t.npy", False)]
+
+    def no_reads(*_):  # resident: the file is not read again
+        raise AssertionError("read from the file")
+
+    monkeypatch.setattr(table, "_read", no_reads)
+    for _ in range(2):
+        blocks = list(table.blocks())
+        assert [s for s, _ in blocks] == [0, 8, 16, 24, 32] and [len(b) for _, b in blocks] == [8, 8, 8, 8, 5]
+        assert np.array_equal(torch.cat([b for _, b in blocks]).numpy(), data)
+        blocks[0][1].fill_(-1)  # every block its own copy
+    assert np.array_equal(table[5].numpy(), data[5]) and np.array_equal(table[3:9].numpy(), data[3:9])
+    monkeypatch.undo()
+    table.close()  # the memory goes back and the table streams again
+    assert not table.resident and record.used == 0 and record.tables == []
+    assert np.array_equal(torch.cat([b for _, b in table.blocks()]).numpy(), data)
+    del table, blocks
+    gc.collect()
+
+
+def test_tables_over_the_budget_or_the_free_memory_keep_streaming(tmp_path, monkeypatch, resident):
+    data = np.ones((40, 4), np.float32)  # 640 bytes
+    np.save(tmp_path / "a.npy", data)
+    np.save(tmp_path / "b.npy", 2 * data)
+    record = resident(budget=1000)  # room for one of them
+    a = serve.HostTable(tmp_path / "a.npy", "cpu", rows=16)
+    b = serve.HostTable(tmp_path / "b.npy", "cpu", rows=16)
+    assert a.resident and not b.resident and record.used == 640 and record.info()["budget_gb"] == 0.0
+    assert record.streamed == [{"table": f"{tmp_path.name}/b.npy", "why": "over the budget: 0.00 GB in all > 0.00 GB"}]
+    assert np.array_equal(torch.cat([x for _, x in b.blocks()]).numpy(), 2 * data)
+    monkeypatch.setattr(serve, "available_memory", lambda: 1000)
+    record = resident(budget=10**6, reserve=500)  # 1000 bytes available, 640 needed, 500 to keep
+    c = serve.HostTable(tmp_path / "a.npy", "cpu", rows=16)
+    assert not c.resident and record.used == 0 and "kept free" in record.streamed[0]["why"]
+    monkeypatch.setattr(serve, "available_memory", lambda: None)  # unknown (Windows): only the budget counts
+    assert serve.HostTable(tmp_path / "a.npy", "cpu", rows=16).resident
+    serve.resident_host_tables(0)
+    assert not serve.HostTable(tmp_path / "a.npy", "cpu", rows=16).resident and serve.RESIDENT.info() is None
+    a.close()
+    del a, b, c
+    gc.collect()
+
+
+def test_a_table_that_fails_to_load_gives_its_memory_back_and_streams(tmp_path, monkeypatch, resident):
+    data = np.arange(64, dtype=np.float32).reshape(16, 4)
+    np.save(tmp_path / "t.npy", data)
+    record = resident()
+    read = serve.HostTable._read
+
+    def failing(self, view, start):
+        if start >= 8:
+            raise OSError("the disk went away")
+        return read(self, view, start)
+
+    monkeypatch.setattr(serve.HostTable, "_read", failing)
+    table = serve.HostTable(tmp_path / "t.npy", "cpu", rows=4, threads=2)
+    assert not table.resident and record.used == 0 and record.tables == []
+    assert record.streamed == [{"table": f"{tmp_path.name}/t.npy", "why": "OSError: the disk went away"}]
+    monkeypatch.setattr(serve.HostTable, "_read", read)
+    assert np.array_equal(torch.cat([b for _, b in table.blocks()]).numpy(), data)
+    del table
+    gc.collect()
+
+
+@pytest.mark.parametrize("bits", [8, 16])
+def test_resident_projections_give_the_same_search(tmp_path, monkeypatch, resident, bits):
+    ch = channel("center", "maxsim")
+    ids, win = write_shards(tmp_path / "emb" / "fake", n=120, d=16, dup=False, rank=6)
+    index_build.build_channel(ch, tmp_path / "emb", tmp_path / "ix", 8, None, "cpu", bits=bits)
+    monkeypatch.setattr(serve, "STAGE1_CHUNK", 50)  # three blocks
+    streamed = serve.TwoStageIndex.load(tmp_path / "ix", ch, candidates=25, host_proj=True)
+    record = resident()
+    held = serve.TwoStageIndex.load(tmp_path / "ix", ch, candidates=25, host_proj=True)
+    assert held.proj.resident and not streamed.proj.resident and record.tables[0]["table"] == "ix/proj.npy"
+    assert [(s, len(b)) for s, b in held.proj.blocks()] == [(0, 50), (50, 50), (100, 20)]
+    q = streamed.stored_query(int(ids[7]))
+    assert torch.equal(held.stage1(q[None]), streamed.stage1(q[None]))
+    allow = torch.zeros(len(ids), dtype=torch.bool)
+    allow[::3] = True
+    for a, b in zip(held.search(q, allow=allow, base=True), streamed.search(q, allow=allow, base=True)):
+        assert torch.equal(a, b)
+    assert held.top(held.scores(q), 20, [int(ids[7])]) == streamed.top(streamed.scores(q), 20, [int(ids[7])])
+    held.proj.close()
+    del held, streamed
+    gc.collect()
+
+
+def test_available_memory_is_the_least_of_the_system_and_the_cgroup(tmp_path):
+    (tmp_path / "meminfo").write_text("MemTotal:       9000 kB\nMemAvailable:    4000 kB\n")
+    (tmp_path / "cgroup").write_text("0::/system.slice/api.service\n")
+    group = tmp_path / "cg" / "system.slice" / "api.service"
+    group.mkdir(parents=True)
+    (group / "memory.max").write_text("5000000\n")
+    (group / "memory.current").write_text("3000000\n")
+    (group / "memory.stat").write_text("anon 1000000\nfile 1500000\n")  # the page cache can be reclaimed
+    paths = (tmp_path / "meminfo", tmp_path / "cgroup", tmp_path / "cg")
+    assert serve.available_memory(*paths) == 5_000_000 - (3_000_000 - 1_500_000)
+    (group / "memory.max").write_text("max\n")
+    assert serve.available_memory(*paths) == 4000 * 1024
+    # An unlimited group under a limited ancestor: the ancestor's room counts, and its shared memory (in "file",
+    # but swap-backed, as resident tables in a shared map would be) is not reclaimable cache.
+    (group.parent / "memory.max").write_text("4000000\n")
+    (group.parent / "memory.current").write_text("3000000\n")
+    (group.parent / "memory.stat").write_text("anon 2000000\nfile 1000000\nshmem 600000\n")
+    assert serve.available_memory(*paths) == 4_000_000 - (3_000_000 - 400_000)
+    assert serve.available_memory(tmp_path / "x", tmp_path / "x", tmp_path / "x") is None
+
+
+def test_resident_blocks_go_to_the_tables_device(tmp_path, resident):
+    np.save(tmp_path / "t.npy", np.zeros((20, 3), np.float32))
+    resident()
+    table = serve.HostTable(tmp_path / "t.npy", "meta", rows=8)  # stands in for an accelerator other than CUDA
+    assert table.resident
+    assert [(s, len(b), b.device.type) for s, b in table.blocks()] == [(0, 8, "meta"), (8, 8, "meta"), (16, 4, "meta")]
+    assert table[[1, 2]].device.type == "meta"
+    table.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_resident_table_is_page_locked_for_cuda(tmp_path, resident):
+    data = np.random.default_rng(1).standard_normal((300, 3, 8)).astype(np.float16)
+    np.save(tmp_path / "t.npy", data)
+    record = resident()
+    table = serve.HostTable(tmp_path / "t.npy", "cuda", rows=64)
+    assert table.resident and record.tables[0]["page_locked"]
+    assert torch.from_numpy(table._resident).is_pinned()
+    blocks = list(table.blocks())
+    assert all(b.device.type == "cuda" for _, b in blocks)
+    assert torch.equal(torch.cat([b for _, b in blocks]).cpu(), torch.from_numpy(data))
+    assert torch.equal(table[[3, 299]].cpu(), torch.from_numpy(data[[3, 299]]))
+    table.close()
+    assert not table.resident and record.used == 0
+    assert torch.equal(torch.cat([b for _, b in table.blocks()]).cpu(), torch.from_numpy(data))
+    del table, blocks
+    gc.collect()
