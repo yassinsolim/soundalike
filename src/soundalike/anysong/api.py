@@ -594,7 +594,8 @@ class AnySong:
                  consensus=None, consensus_quantiles: Sequence[float] | None = None, parts: bool = False,
                  excerpts: bool = False, part_sound_weight: float | None = None,
                  identify_score: float | None = None, durations=None,
-                 excerpt_max_bytes: int = EXCERPT_MAX_BYTES, excerpt_formats: Sequence[str] = ("wav",)):
+                 excerpt_max_bytes: int = EXCERPT_MAX_BYTES, excerpt_formats: Sequence[str] = ("wav",),
+                 prefetch_previews: int = 0):
         self.engine, self.deezer, self.meta, self.keep_previews = engine, deezer, meta, keep_previews
         # Clips of the user's own audio (``excerpt``): the largest upload, the containers that are decoded
         # (``audio.decode_bytes``; WAV alone is read without a decoder library), one clip at a time
@@ -734,6 +735,13 @@ class AnySong:
         self.by_key: dict[tuple[str, str], tuple[int, ...]] = {key: tuple(ids) for key, ids in releases.items()}
         # ISRC -> Deezer id answered by Deezer's ISRC lookup (``resolve_isrc``).
         self.isrcs = LRU(cache_size * 4)
+        # Previews downloaded ahead of a click (``_prefetch``): the songs being fetched now, and when each file this
+        # process downloaded arrived (deleted after ``PREFETCH_KEEP_SECONDS`` unless a request used it).
+        self.prefetch_previews = max(0, int(prefetch_previews))
+        self._prefetcher = (ThreadPoolExecutor(max_workers=2, thread_name_prefix="anysong-prefetch")
+                            if self.prefetch_previews else None)
+        self._prefetching: set[int] = set()
+        self._prefetched: dict[int, float] = {}
 
     def _count(self, kind: str) -> None:
         with self._lock:
@@ -803,9 +811,55 @@ class AnySong:
         q = " ".join(q.split())
         if not q or len(q) > 200:
             raise ApiError(400, "q must be 1-200 characters")
+        hits = self._tracks(q, limit)
+        self._prefetch(hits)
         return {"query": q, "tracks": [{name: hit[name] for name in _CARD_FIELDS}
                                        | {"in_catalog": self.engine.indexed(hit["id"])}
-                                       for hit in self._tracks(q, limit)]}
+                                       for hit in hits]}
+
+    PREFETCH_KEEP_SECONDS = 300.0  # a preview fetched ahead is deleted after this if no request used it
+    PREFETCH_BACKLOG = 8  # downloads waiting or running at once, at most: more searches queue nothing
+
+    def _prefetch(self, hits: Sequence[dict]) -> None:
+        """Download in the background, without the GPU, the previews of the first ``prefetch_previews`` hits that a
+        click would have to fetch: not in the catalog, not already answered, with the preview URL the search
+        brought in. The second or so a new song's preview takes is then spent while the listener is choosing."""
+        if not self.prefetch_previews:
+            return
+        self._reap_prefetched()
+        for hit in hits[:self.prefetch_previews]:
+            tid = hit["id"]
+            info = self.known.get(tid)
+            if not hit["has_preview"] or not info or self.engine.indexed(tid) or self.results.get(tid) is not None:
+                continue
+            with self._lock:
+                if (tid in self._prefetched or tid in self._prefetching
+                        or len(self._prefetching) >= self.PREFETCH_BACKLOG):
+                    continue
+                self._prefetching.add(tid)
+            self._prefetcher.submit(self._prefetch_one, tid, info)
+
+    def _prefetch_one(self, tid: int, info: dict) -> None:
+        owned = False
+        try:
+            existed = self.deezer.preview_path(tid).exists()
+            owned = self.deezer.fetch_preview(tid, info) is not None and not existed and not self.keep_previews
+        except Exception:  # noqa: BLE001 - a click fetches the song again and reports what went wrong
+            pass
+        with self._lock:
+            self._prefetching.discard(tid)
+            if owned:
+                self._prefetched[tid] = time.monotonic()
+
+    def _reap_prefetched(self) -> None:
+        """Delete the files this process fetched ahead that nobody asked for (``_live`` deletes the ones it uses)."""
+        now = time.monotonic()
+        with self._lock:
+            old = [tid for tid, at in self._prefetched.items() if now - at > self.PREFETCH_KEEP_SECONDS]
+            for tid in old:
+                del self._prefetched[tid]
+        for tid in old:
+            self.deezer.preview_path(tid).unlink(missing_ok=True)
 
     def _catalog_release(self, key: tuple[str, str], version: set[str], tags: frozenset[str]) -> int | None:
         """The indexed release of song ``key`` with the requested version words and content tags, if any."""
@@ -2729,6 +2783,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--similar-per-min", type=float, default=20)
     p.add_argument("--max-pending", type=int, default=8)
     p.add_argument("--cache-size", type=int, default=4096)
+    p.add_argument("--prefetch-previews", type=int, default=3,
+                   help="download the previews of the first N search hits a click would have to fetch, in the "
+                        "background (0: off)")
     p.add_argument("--learn-queue", type=Path, default=None,
                    help="append songs answered live (Deezer track and artist ids, UTC day) for anysong.crawl")
     p.add_argument("--ranker", type=Path, default=None,
@@ -2972,6 +3029,7 @@ def main(argv: list[str] | None = None) -> None:
                       parts=args.parts, excerpts=args.excerpts, part_sound_weight=args.part_sound_weight,
                       identify_score=args.identify_score, durations=durations,
                       excerpt_max_bytes=int(args.excerpt_max_mb * 2**20), excerpt_formats=args.excerpt_formats,
+                      prefetch_previews=args.prefetch_previews,
                       **_overall_scales(args.overall))
     server = Server((args.host, args.port), service, args.search_per_min, args.similar_per_min,
                     args.cors_origin, args.client_ip_header, dissect_per_min=args.dissect_per_min,
