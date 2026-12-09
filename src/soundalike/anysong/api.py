@@ -766,6 +766,7 @@ class AnySong:
                      "live": self.dissector is not None, "graded": self.stems.calib is not None,
                      "dissected": dissected}
         blend = getattr(self.engine, "blend", None)
+        resident = getattr(self.engine, "resident", None)
         return {"ok": True, "device": self.engine.device,
                 "channels": {name: len(ix) for name, ix in self.engine.indexes.items()},
                 "cached_results": len(self.results), "served": served, "scene": scene, "tempo": tempo,
@@ -774,6 +775,7 @@ class AnySong:
                 "popularity": None if self.popularity is None else {"songs": len(self.popularity)},
                 "consensus": None if self.consensus is None else self.consensus.info(),
                 "host_tables": list(getattr(self.engine, "host_tables", ())),
+                "resident_host_tables": None if resident is None else resident.info(),
                 "match_quantiles": "custom" if self.custom_match_quantiles else "default",
                 "language_search": self.language_rows is not None,
                 "language_detector": None if self.language_detector is None else detections,
@@ -2739,7 +2741,7 @@ def main(argv: list[str] | None = None) -> None:
     import torch
 
     from .deezer import Deezer
-    from .serve import CHANNELS, Engine, load_meta
+    from .serve import CHANNELS, RESIDENT_RESERVE, Engine, load_meta, resident_host_tables
 
     p = argparse.ArgumentParser(prog="anysong-api")
     p.add_argument("--index", required=True, help="index_build output or a shard directory (see serve)")
@@ -2771,6 +2773,14 @@ def main(argv: list[str] | None = None) -> None:
                    help="tables kept in host memory (the file cache) and read block by block for each request "
                         "instead of living on the GPU, with the same results: a channel's stage-1 projections "
                         "(built indexes only), 'head' = the --blend-head table. For cards the tables do not fit")
+    p.add_argument("--resident-host-tables", type=float, default=0, metavar="GB",
+                   help="hold the --host-tables tables and the streamed consensus windows whole in this process's "
+                        "memory, read once at start and page-locked for CUDA, up to this many GB in all, instead of "
+                        "reading their files for every request (the same results; a table that does not fit, or "
+                        "fails to load, streams as before; 0: off)")
+    p.add_argument("--resident-reserve-gb", type=float, default=RESIDENT_RESERVE / 1e9,
+                   help="memory that must stay available after each resident table (default %(default)g GB); a "
+                        "table that would leave less streams")
     p.add_argument("--vram-cap-gb", type=float, default=None,
                    help="testing: cap this process's CUDA memory (torch.cuda.set_per_process_memory_fraction), so "
                         "a profile meant for a smaller card fails loudly when it overshoots")
@@ -2911,6 +2921,10 @@ def main(argv: list[str] | None = None) -> None:
     for channel in args.host_tables:
         if channel != "head" and not (Path(args.index) / channel / "meta.json").exists():
             p.error(f"--host-tables {channel} needs a built {channel} index (index_build)")
+    if args.resident_host_tables < 0 or args.resident_reserve_gb < 0:
+        p.error("--resident-host-tables and --resident-reserve-gb cannot be negative")
+    if args.resident_host_tables and not (args.host_tables or args.consensus_windows == "stream"):
+        p.error("--resident-host-tables needs --host-tables or --consensus-windows stream")
     if args.vram_cap_gb is not None and args.device.startswith("cuda"):
         card = torch.device(args.device).index or 0
         torch.cuda.set_per_process_memory_fraction(
@@ -2925,8 +2939,12 @@ def main(argv: list[str] | None = None) -> None:
 
     scratch = args.preview_dir or Path(tempfile.mkdtemp(prefix="anysong-"))
     t = time.perf_counter()
+    # Before any table is made: the stage-1 projections (Engine), the head table (Blend) and the consensus windows.
+    resident = resident_host_tables(int(args.resident_host_tables * 1e9), int(args.resident_reserve_gb * 1e9)) \
+        if args.resident_host_tables else None
     engine = Engine(args.index, args.channels, args.device, candidates=args.candidates, hub_alpha=args.hub_alpha,
                     half_stage1=args.half_stage1, host_proj=[t for t in args.host_tables if t != "head"])
+    engine.resident = resident
     if args.blend_head is not None:
         from .blend import WEIGHTS, Blend
 

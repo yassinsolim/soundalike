@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
 import sys
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -216,6 +217,94 @@ def _to_device(arr: np.ndarray, device: str, rows: int = 16384) -> torch.Tensor:
     return out
 
 
+RESIDENT_RESERVE = 2 * 10**9  # bytes of memory that must stay available after a table is made resident
+
+
+@dataclass
+class ResidentTables:
+    """What ``HostTable``s may hold whole in host memory (``resident_host_tables``), and what they do hold."""
+
+    budget: int = 0  # bytes in all; 0: every table streams from its file
+    reserve: int = RESIDENT_RESERVE  # bytes that must stay available after each table
+    used: int = 0
+    tables: list[dict] = field(default_factory=list)  # the resident ones
+    streamed: list[dict] = field(default_factory=list)  # the ones that could not be, and why
+
+    def info(self) -> dict | None:
+        """For /healthz; None while the mode is off."""
+        if not self.budget:
+            return None
+        return {"budget_gb": round(self.budget / 1e9, 2), "gb": round(self.used / 1e9, 2),
+                "tables": list(self.tables), "streamed": list(self.streamed)}
+
+
+RESIDENT = ResidentTables()
+
+
+def resident_host_tables(budget_bytes: int, reserve_bytes: int = RESIDENT_RESERVE) -> ResidentTables:
+    """Every ``HostTable`` made from now on is resident: its whole file is read into host memory once, page-locked
+    for CUDA, while the resident tables stay within ``budget_bytes`` in all and at least ``reserve_bytes`` stay
+    available after each (``available_memory``). A table that does not fit, or fails to load, streams from its file
+    as before. ``budget_bytes`` 0 switches the mode off for tables made later. Returns the new record."""
+    global RESIDENT
+    RESIDENT = ResidentTables(max(0, int(budget_bytes)), max(0, int(reserve_bytes)))
+    return RESIDENT
+
+
+def available_memory(meminfo: str | Path = "/proc/meminfo", self_cgroup: str | Path = "/proc/self/cgroup",
+                     cgroup_root: str | Path = "/sys/fs/cgroup") -> int | None:
+    """Bytes this process can still take for good: the least of the system's MemAvailable (a container's own, under
+    lxcfs) and the room left under its cgroup v2 ``memory.max``, page cache counted as free because it can be
+    reclaimed. None where neither is known (no /proc, as on Windows)."""
+    room = []
+    try:
+        for line in Path(meminfo).read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                room.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        line = next(x for x in Path(self_cgroup).read_text().splitlines() if x.startswith("0::"))
+        group = Path(cgroup_root) / line[3:].strip().lstrip("/")
+        limit = (group / "memory.max").read_text().strip()
+        if limit != "max":
+            stat = dict(x.split()[:2] for x in (group / "memory.stat").read_text().splitlines() if x.strip())
+            held = int((group / "memory.current").read_text()) - int(stat.get("file", 0))
+            room.append(int(limit) - held)
+    except (OSError, ValueError, IndexError, StopIteration):
+        pass
+    return min(room) if room else None
+
+
+def _host_buffer(nbytes: int) -> tuple[mmap.mmap | None, np.ndarray]:
+    """``nbytes`` of page-aligned host memory as uint8: an anonymous memory map where this process can advise the
+    system on it (Linux: left out of child processes, in huge pages where it can be), else a numpy allocation."""
+    if hasattr(mmap, "MADV_DONTFORK"):
+        mem = mmap.mmap(-1, max(nbytes, 1))
+        for advice in ("MADV_DONTFORK", "MADV_HUGEPAGE"):
+            try:
+                mem.madvise(getattr(mmap, advice))
+            except (AttributeError, OSError):
+                pass
+        return mem, np.frombuffer(mem, np.uint8, count=nbytes)
+    raw = np.empty(nbytes + mmap.PAGESIZE, np.uint8)
+    skip = -raw.__array_interface__["data"][0] % mmap.PAGESIZE
+    return None, raw[skip:skip + nbytes]
+
+
+def _cuda_host_register(view: np.ndarray) -> None:
+    """Page-lock ``view``'s memory with the CUDA driver: copies to the card then read it directly, and the system
+    never swaps it out."""
+    err = torch.cuda.cudart().cudaHostRegister(view.__array_interface__["data"][0], view.nbytes, 1)  # portable
+    if int(err) != 0:
+        raise OSError(f"cudaHostRegister: {err}")
+
+
+def _cuda_host_unregister(view: np.ndarray) -> None:
+    torch.cuda.cudart().cudaHostUnregister(view.__array_interface__["data"][0])
+
+
 class HostTable:
     """A C-order ``.npy`` array [N, ...] that stays in host memory, in the file cache rather than in the process, and
     crosses to the device in row blocks each time it is used (``blocks``): for tables a small card has no room to
@@ -224,9 +313,15 @@ class HostTable:
 
     With ``threads`` (default: 6 for a CUDA device, none otherwise), reader threads fill a few buffers of ``rows``
     rows, page-locked for CUDA, ahead of the consumer (with ``os.preadv`` where it exists, see ``RowFile``; else from
-    a memory map), so the copy to the card is not held up by the file reads. One consumer at a time."""
+    a memory map), so the copy to the card is not held up by the file reads. One consumer at a time.
+
+    Resident (``resident_host_tables`` before the table is made): the whole file is read into this process's memory
+    once, page-locked for CUDA, and the blocks cross to the device from there, the same numbers in the same blocks;
+    nothing waits for the file or a cache that other programs share. A table that does not fit the budget or the
+    free memory, or fails to load, streams as above; ``close`` gives the memory back and the table streams again."""
 
     def __init__(self, path: Path | str, device: torch.device | str, rows: int = 16384, threads: int | None = None):
+        self.path = Path(path)
         self.mm = np.load(path, mmap_mode="r")
         self.shape, self.dtype = tuple(self.mm.shape), getattr(torch, self.mm.dtype.name)
         self.device, self.rows = torch.device(device), int(rows)
@@ -235,17 +330,34 @@ class HostTable:
         self.fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)) if hasattr(os, "preadv") else None
         self._buffers: list[torch.Tensor] | None = None
         self._pool: ThreadPoolExecutor | None = None
+        self._resident: np.ndarray | None = None  # the whole table, when resident
+        self._resident_map: mmap.mmap | None = None
+        self._page_locked = False
+        self._policy: ResidentTables | None = None
+        if RESIDENT.budget:
+            self._make_resident(RESIDENT)
 
     def __len__(self) -> int:
         return self.shape[0]
 
+    @property
+    def name(self) -> str:
+        """The file as the index directory names it, e.g. ``sonic/full.npy``."""
+        return f"{self.path.parent.name}/{self.path.name}"
+
+    @property
+    def resident(self) -> bool:
+        return self._resident is not None
+
     def __getitem__(self, rows) -> torch.Tensor:
         """A row or a few rows on the device, as stored."""
-        return torch.from_numpy(np.array(self.mm[rows])).to(self.device)
+        source = self.mm if self._resident is None else self._resident
+        return torch.from_numpy(np.array(source[rows])).to(self.device)
 
-    def _fill(self, buffer: torch.Tensor, start: int) -> int:
-        n = min(self.rows, len(self) - start)
-        view = buffer.numpy()[:n]
+    def _read(self, view: np.ndarray, start: int) -> int:
+        """Rows ``start``... of the file into ``view`` (as many as it holds, to the table's end); how many."""
+        n = min(len(view), len(self) - start)
+        view = view[:n]
         if self.fd is None:
             np.copyto(view, self.mm[start:start + n])
             return n
@@ -257,9 +369,84 @@ class HostTable:
             got += read
         return n
 
+    def _fill(self, buffer: torch.Tensor, start: int) -> int:
+        return self._read(buffer.numpy(), start)
+
+    def _make_resident(self, policy: ResidentTables) -> None:
+        """Read the whole file into host memory (``_host_buffer``) with the reader threads, then page-lock it for
+        CUDA, if ``policy``'s budget and the free memory allow; otherwise, or when anything fails, give back what was
+        taken and keep streaming. Either way ``policy`` records it."""
+        nbytes = len(self) * self.row_bytes
+        if not nbytes:
+            return
+        if policy.used + nbytes > policy.budget:
+            return self._keep_streaming(policy, f"over the budget: {(policy.used + nbytes) / 1e9:.2f} GB in all "
+                                                f"> {policy.budget / 1e9:.2f} GB")
+        free = available_memory()
+        if free is not None and free - nbytes < policy.reserve:
+            return self._keep_streaming(policy, f"{free / 1e9:.2f} GB available, {nbytes / 1e9:.2f} GB needed and "
+                                                f"{policy.reserve / 1e9:.2f} GB kept free")
+        t = time.perf_counter()
+        mem = raw = view = None
+        locked = False
+        try:
+            mem, raw = _host_buffer(nbytes)
+            view = raw.view(self.mm.dtype).reshape(self.shape)
+            with ThreadPoolExecutor(max(1, self.threads), thread_name_prefix="hosttable-load") as pool:
+                for _ in pool.map(lambda s: self._read(view[s:s + self.rows], s), range(0, len(self), self.rows)):
+                    pass
+            if self.device.type == "cuda":
+                _cuda_host_register(raw)  # the last step: nothing after it can fail
+                locked = True
+        except Exception as exc:  # noqa: BLE001 - whatever fails, the table streams as before
+            view = raw = None
+            if mem is not None:
+                try:
+                    mem.close()
+                except BufferError:
+                    pass
+            return self._keep_streaming(policy, f"{type(exc).__name__}: {exc}"[:200])
+        self._resident, self._resident_map, self._page_locked, self._policy = view, mem, locked, policy
+        policy.used += nbytes
+        secs = round(time.perf_counter() - t, 1)
+        policy.tables.append({"table": self.name, "gb": round(nbytes / 1e9, 2), "secs": secs, "page_locked": locked})
+        print(f"resident host table {self.name}: {nbytes / 1e9:.2f} GB in {secs} s"
+              f"{', page-locked' if locked else ''}", flush=True)
+
+    def _keep_streaming(self, policy: ResidentTables, why: str) -> None:
+        policy.streamed.append({"table": self.name, "why": why})
+        print(f"host table {self.name} streams from its file: {why}", flush=True)
+
+    def close(self) -> None:
+        """Give a resident table's memory back (no longer page-locked, unmapped); it streams from its file again."""
+        view, mem, locked, policy = self._resident, self._resident_map, self._page_locked, self._policy
+        if view is None:
+            return
+        self._resident = self._resident_map = self._policy = None
+        self._page_locked = False
+        if locked:
+            try:
+                _cuda_host_unregister(view)
+            except Exception:  # noqa: BLE001 - the driver may already be gone at exit
+                pass
+        if policy is not None:
+            policy.used -= view.nbytes
+            policy.tables = [t for t in policy.tables if t["table"] != self.name]
+        del view
+        if mem is not None:
+            try:
+                mem.close()
+            except BufferError:  # a view handed out still holds it; the collector unmaps it with that view
+                pass
+
     def blocks(self) -> Iterator[tuple[int, torch.Tensor]]:
         """(first row, the next ``rows`` rows on the device) over the whole table, in row order."""
         cuda = self.device.type == "cuda"
+        if self._resident is not None:
+            for s in range(0, len(self), self.rows):
+                block = torch.from_numpy(self._resident[s:s + self.rows])
+                yield s, block.to(self.device) if cuda else block.clone()
+            return
         if not self.threads:
             for s in range(0, len(self), self.rows):
                 yield s, torch.from_numpy(np.array(self.mm[s:s + self.rows])).to(self.device)
