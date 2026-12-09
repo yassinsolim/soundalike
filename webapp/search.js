@@ -87,8 +87,14 @@
   const clipCaptureSeconds = [10, 20, 30];
   const clipFileLimitBytes = 400 * 1024 * 1024;
   // Decoded audio is held in memory, so a file's length is gated too: about
-  // 0.7 GB for an hour at 24 kHz stereo, and longer files are refused.
-  const clipFileMaxSeconds = 3600;
+  // 0.6 GB for half an hour at 44.1 kHz stereo, and longer files are refused.
+  const clipFileMaxSeconds = 1800;
+  // The catalog's previews are MP3, 128 kbit/s, both channels, 44.1 kHz. The
+  // sound model hears that encode, so a clip goes through it before it is
+  // sent (LAME as WebAssembly, vendored under /vendor/lame).
+  const clipPassRate = 44100;
+  const clipPassKbps = 128;
+  const clipLameWasm = "/vendor/lame/mp3.wasm";
   const clipSourceLabels = {
     preview: "The 30-second preview",
     tab: "Any part, from YouTube or another tab",
@@ -1575,13 +1581,13 @@
     return clipContext;
   }
 
-  // Files decode at 24 kHz, the rate the engine hears, so a long file costs
-  // about half the memory it would at the device rate. Where the constructor
-  // ignores the rate this falls back to the shared context.
+  // Files decode at 44.1 kHz with both channels: the MP3 pass below needs the
+  // stereo and the treble. Where the constructor ignores the rate this falls
+  // back to the shared context.
   function decodeContext() {
     if (!clipDecodeContext) {
       try {
-        clipDecodeContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+        clipDecodeContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: clipPassRate });
       } catch {
         clipDecodeContext = audioContext();
       }
@@ -1688,24 +1694,72 @@
     document.querySelector("#clip-again").onclick = () => showSource(picked, source);
   }
 
-  // The span as a small file: one channel, 24 kHz, 16 bits, brought to full
-  // scale, because the sound model hears level and catalog songs sit there.
-  async function clipWav(buffer, start, end) {
-    const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    let rate = 24000;
-    let context;
-    try {
-      context = new Offline(1, Math.round((end - start) * rate), rate);
-    } catch {
-      // Older browsers only render at the usual rates.
-      rate = 44100;
-      context = new Offline(1, Math.round((end - start) * rate), rate);
-    }
+  // The span of a buffer, rendered to `channels` at `rate`.
+  function renderSpan(Offline, buffer, start, end, channels, rate) {
+    const context = new Offline(channels, Math.round((end - start) * rate), rate);
     const node = context.createBufferSource();
     node.buffer = buffer;
     node.connect(context.destination);
     node.start(0, start, end - start);
-    const data = (await context.startRendering()).getChannelData(0);
+    return context.startRendering();
+  }
+
+  let clipEncoder = null;
+
+  // The span as MP3 bytes: LAME, constant 128 kbit/s, both channels.
+  async function mp3Pass(left, right) {
+    if (!window.WasmMediaEncoder) throw new Error("encoder");
+    try {
+      if (!clipEncoder) clipEncoder = window.WasmMediaEncoder.createEncoder("audio/mpeg", clipLameWasm);
+      const encoder = await clipEncoder;
+      encoder.configure({ sampleRate: clipPassRate, channels: 2, bitrate: clipPassKbps });
+      const parts = [];
+      // The encoder's output is its own buffer: each piece is copied.
+      for (let at = 0; at < left.length; at += clipPassRate) {
+        parts.push(encoder.encode([left.subarray(at, at + clipPassRate), right.subarray(at, at + clipPassRate)]).slice());
+      }
+      parts.push(encoder.finalize().slice());
+      const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+      let at = 0;
+      for (const part of parts) {
+        bytes.set(part, at);
+        at += part.length;
+      }
+      return bytes;
+    } catch {
+      clipEncoder = null;
+      throw new Error("encoder");
+    }
+  }
+
+  // The span as a small file. It is encoded as the catalog was (MP3, 128
+  // kbit/s, both channels at full bandwidth) and decoded again; what is sent is
+  // that sound as one channel, 24 kHz, 16 bits, brought to full scale, because
+  // the sound model hears level and catalog songs sit there.
+  async function clipWav(buffer, start, end) {
+    const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const seconds = end - start;
+    const stereo = await renderSpan(Offline, buffer, start, end, 2, clipPassRate);
+    const clamp = data => data.map(sample => (sample > 1 ? 1 : sample < -1 ? -1 : sample));
+    const left = clamp(stereo.getChannelData(0));
+    const right = clamp(stereo.getChannelData(1));
+    let loudest = 0;
+    for (let index = 0; index < left.length; index += 1) {
+      loudest = Math.max(loudest, Math.abs(left[index]), Math.abs(right[index]));
+    }
+    if (loudest < 0.001) throw new Error("quiet");
+    const passed = await mp3Pass(left, right);
+    const heard = await decodeContext().decodeAudioData(passed.buffer);
+    let rate = 24000;
+    let mono;
+    try {
+      mono = await renderSpan(Offline, heard, 0, seconds, 1, rate);
+    } catch {
+      // Older browsers only render at the usual rates.
+      rate = 44100;
+      mono = await renderSpan(Offline, heard, 0, seconds, 1, rate);
+    }
+    const data = mono.getChannelData(0);
     let peak = 0;
     for (let index = 0; index < data.length; index += 1) {
       const level = Math.abs(data[index]);
@@ -1758,7 +1812,9 @@
       failed(
         error && error.message === "quiet"
           ? "That part is silent. Pick another part."
-          : "Your browser could not prepare that clip."
+          : error && error.message === "encoder"
+            ? "The audio encoder could not be loaded. Check your connection and try again."
+            : "Your browser could not prepare that clip."
       );
       return;
     }
@@ -1993,7 +2049,7 @@
       };
       tap.port.onmessage = event => {
         chunks.push(event.data);
-        got += event.data.length;
+        got += event.data[0].length;
         clipSay(body, `Capturing… ${Math.min(seconds, Math.floor(got / context.sampleRate))} of ${seconds} s`);
         if (got >= need) resolve();
       };
@@ -2016,17 +2072,21 @@
       clipSay(body, `Less than ${clips ? clips.min : 10} seconds were captured.`);
       return;
     }
-    const buffer = context.createBuffer(1, frames, context.sampleRate);
-    const data = buffer.getChannelData(0);
+    const buffer = context.createBuffer(2, frames, context.sampleRate);
     let at = 0;
     let energy = 0;
-    for (const chunk of chunks) {
-      const take = Math.min(chunk.length, frames - at);
+    for (const [left, right] of chunks) {
+      const take = Math.min(left.length, frames - at);
       if (take <= 0) break;
-      data.set(chunk.subarray(0, take), at);
+      buffer.getChannelData(0).set(left.subarray(0, take), at);
+      buffer.getChannelData(1).set(right.subarray(0, take), at);
       at += take;
     }
-    for (let index = 0; index < frames; index += 1) energy += data[index] * data[index];
+    for (let channel = 0; channel < 2; channel += 1) {
+      const data = buffer.getChannelData(channel);
+      for (let index = 0; index < frames; index += 1) energy += data[index] * data[index];
+    }
+    energy /= 2;
     // Quieter than -60 dB on average: nothing was playing, or no sound was shared.
     if (Math.sqrt(energy / frames) < 0.001) {
       clipSay(body, "Almost nothing was heard. Is the tab playing, and was “Also share tab audio” on?");
