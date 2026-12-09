@@ -105,6 +105,9 @@ class FakeDeezer:
         path.write_bytes(self.preview)
         return path
 
+    def preview_path(self, tid):
+        return self.tmp_path / f"{tid}.mp3"
+
     def search(self, q, limit, language=None):
         self.searches += 1
         self.languages.append(language)
@@ -1345,6 +1348,69 @@ def test_search_upstream_failure(svc):
     svc.deezer.fail = True
     with pytest.raises(api.ApiError) as err:
         svc.search("abc")
+    assert err.value.status == 502
+
+
+def _settled(svc):
+    for _ in range(200):
+        if not svc._prefetching:
+            return
+        threading.Event().wait(0.01)
+    raise AssertionError("prefetch did not finish")
+
+
+def test_search_fetches_the_previews_a_click_would_need_and_the_click_uses_them(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.search("one more time")
+    _settled(svc)
+    # 99 is not in the catalog and has a preview; 5 is in the catalog (and has none): nothing to fetch.
+    assert (tmp_path / "99.mp3").exists() and not (tmp_path / "5.mp3").exists()
+    r = svc.similar(99)
+    assert r["query"]["source"] == "live" and svc.deezer.lookups == 0
+    assert not (tmp_path / "99.mp3").exists()  # used, so deleted like any scratch preview
+
+
+def test_prefetch_is_off_by_default_and_skips_songs_already_answered(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META)
+    svc.search("one more time")
+    assert not (tmp_path / "99.mp3").exists()
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.known.put(99, svc.deezer.tracks[99])
+    svc.results.put(99, {})  # the song's lists are in the cache: its preview is not needed
+    svc._prefetch([{"id": 99, "has_preview": True}])
+    assert not svc._prefetching and not (tmp_path / "99.mp3").exists()
+
+
+def test_a_preview_nobody_asked_for_is_deleted_but_a_kept_one_is_not(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: now[0])
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.search("one more time")
+    _settled(svc)
+    assert (tmp_path / "99.mp3").exists()
+    now[0] += api.AnySong.PREFETCH_KEEP_SECONDS - 1
+    svc._reap_prefetched()
+    assert (tmp_path / "99.mp3").exists()
+    now[0] += 2
+    svc._reap_prefetched()
+    assert not (tmp_path / "99.mp3").exists() and not svc._prefetched
+    kept = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3, keep_previews=True)
+    kept.search("one more time")
+    _settled(kept)
+    now[0] += 10_000
+    kept._reap_prefetched()
+    assert (tmp_path / "99.mp3").exists()
+
+
+def test_a_failed_prefetch_leaves_the_click_to_report_the_error(tmp_path):
+    deezer = FakeDeezer(tmp_path)
+    svc = api.AnySong(FakeEngine(), deezer, META, prefetch_previews=3)
+    deezer.fetch_preview = lambda tid, meta=None: (_ for _ in ()).throw(RuntimeError("cdn down"))
+    svc.search("one more time")
+    _settled(svc)
+    assert not svc._prefetched
+    with pytest.raises(api.ApiError) as err:
+        svc.similar(99)
     assert err.value.status == 502
 
 
