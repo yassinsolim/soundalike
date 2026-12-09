@@ -131,6 +131,14 @@ whole song.
 - The button shows only when the matcher's answer says it can match parts.
   Lists are saved per part, and a new search always starts from the whole
   preview. Needs runtime 2.16.0.
+- **Any part of the whole song (beta).** The picker's second choice swaps the
+  30-second timeline for the whole song's length. Soundalike's hosted part
+  service finds a recording of the song, checks that it is the same recording as
+  the catalog's preview, cuts the part you picked (10 to 30 seconds) and has it
+  matched; nothing is stored. It takes 4 to 9 seconds, and if no recording of
+  the song can be verified the page says so. The choice shows only while the
+  service is up; the chip then reads "Matching 3:15–3:35 of the song". "Play
+  this part" is for the preview only. Needs the next runtime after 2.16.0.
 
 ## Show more, Recent, and coming back to a list
 
