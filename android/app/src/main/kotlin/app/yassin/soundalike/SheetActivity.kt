@@ -208,6 +208,8 @@ class SheetActivity : ComponentActivity() {
                     isPlaying = model::isPlayingInSpotify,
                     onRetry = model::retry,
                     onMatchPart = model::matchPart,
+                    onMatchSongPart = model::matchSongPart,
+                    songLength = model::songLength,
                     missingApp = model.missingApp,
                     onGetApp = model::installMissingApp,
                     onDismissMissingApp = { model.missingApp = null },

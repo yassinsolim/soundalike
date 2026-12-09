@@ -118,4 +118,54 @@ class PartTest {
         assertEquals(PartLimits(30, 10, 20, null), results.parts)
         assertEquals("$base/api/anysong/similar?artist=Adele&k=20&lang=same&part=10-20&title=Hello", requests.first { "/api/anysong/" in it })
     }
+
+    private val songAnswer = """{"ok":true,"query":{"id":7,"title":"Hello","artist":"Adele","source":"excerpt",
+        "parts":{"min_s":10,"max_s":30,"preview_s":30,"song_offset_s":null}},
+        "results":{"main":[{"id":2,"title":"x","artist":"y","match":50}]},"fetch":{"source":"library"}}"""
+
+    @Test fun aPartOfTheWholeSongIsAskedOfThePartService() = runTest {
+        val requests = mutableListOf<String>()
+        val http = Http { url, _, _ ->
+            requests += url
+            if ("/api/anysong/part" in url) HttpResponse(200, songAnswer, url) else HttpResponse(404, "", url)
+        }
+        val results = SoundalikeClient(http, base).songPart(seed, 7, Part(100, 125))
+        assertEquals("$base/api/anysong/part?end=125&id=7&k=20&lang=same&start=100", requests.first())
+        assertEquals(Part(100, 125), results.songPart)
+        assertNull(results.part)
+        assertEquals(7L, results.seed.deezerId)
+        assertEquals("x", results.matches.single().title)
+    }
+
+    @Test fun thePartServiceSaysWhyItCouldNotHelp() = runTest {
+        suspend fun failure(status: Int, retries: Int = 0): Throwable {
+            var asked = 0
+            val http = Http { url, _, _ -> asked++; HttpResponse(status, "", url) }
+            val error = runCatching { SoundalikeClient(http, base).songPart(seed, 7, Part(100, 125)) }.exceptionOrNull()!!
+            assertEquals(1 + retries, asked)
+            return error
+        }
+        assertEquals(SoundalikeError.NoRecording::class, failure(404)::class)
+        assertEquals(SoundalikeError.RateLimited::class, failure(429)::class)
+        assertEquals(SoundalikeError.Server(400).status, (failure(400) as SoundalikeError.Server).status)
+        // Busy answers are retried twice.
+        assertEquals(503, (failure(503, retries = 2) as SoundalikeError.Server).status)
+    }
+
+    @Test fun theSongsLengthComesFromTheInfoRequest() = runTest {
+        val requests = mutableListOf<String>()
+        fun client(status: Int, body: String) = SoundalikeClient(Http { url, _, _ -> requests += url; HttpResponse(status, body, url) }, base)
+        assertEquals(213, client(200, """{"ok":true,"duration":213,"min_s":10,"max_s":30}""").songLength(7))
+        assertEquals("$base/api/anysong/part?id=7&info=1", requests.single())
+        assertNull(client(404, "").songLength(7))
+        assertNull(client(200, """{"ok":true,"duration":0}""").songLength(7))
+    }
+
+    @Test fun wholeSongLimitsCountFromTheStartOfTheSong() {
+        val song = Parts.songLimits(215)
+        assertEquals(listOf(10, 15, 20, 25, 30), song.lengths)
+        assertEquals(Part(100, 125), Parts.fit(101.0, 124.0, song))
+        assertEquals(Part(185, 215), Parts.fit(200.0, 260.0, song))
+        assertEquals("1:40–2:05 of the song", Parts.label(Part(100, 125), song))
+    }
 }

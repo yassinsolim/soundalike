@@ -98,5 +98,8 @@ object Parts {
         return "${whole / 60}:${(whole % 60).toString().padStart(2, '0')}"
     }
 
+
+    /** The limits of a whole song of `seconds` (0 while unknown): 10 to 30 seconds of it, times counted from 0:00. */
+    fun songLimits(seconds: Int): PartLimits = PartLimits(seconds, 10, 30, 0.0)
     private fun snap(seconds: Double): Int = (seconds / STEP_SECONDS).roundToInt() * STEP_SECONDS
 }

@@ -89,6 +89,11 @@ app; with a server that can't, nothing shows and nothing is asked.
 - A server that refuses `part=` (400 or 404) is asked once more without it, and an answer without `query.part` is
   shown as the whole preview. From the phone to the first list for a part: two taps (Match a part, Apply) for the
   default 0:10–0:20.
+- **Any part of the whole song (beta).** The picker's second chip swaps the preview's bar for the song's whole
+  length (from `GET /api/anysong/part?id=<Deezer id>&info=1`; the choice is dropped if the service can't cut the
+  song), with the same 5-second grid and 10 to 30 s lengths. Apply asks `GET /api/anysong/part?id&start&end` (up to
+  60 s; 503 is retried twice, 404 says no recording could be verified, 429 asks to wait); the chip then reads
+  "Matching 1:40–2:05 of the song". "Play this part" is for the preview only. Tests: `PartTest` in `core`.
 
 There is no waveform: drawing one means downloading and decoding the preview before the picker can open.
 
