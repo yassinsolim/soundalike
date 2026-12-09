@@ -534,7 +534,7 @@ const LEGACY_APIS = ["/api/search", "/api/recommend", "/api/stats", "/api/spicet
 
 // excerpt: answers POST /api/anysong/excerpt, (query parameters, request) -> response.
 function loadMain({
-  hash = "", search = "", storage, local, body = mainBestBody, best, tracks = TRACKS, globals, excerpt,
+  hash = "", search = "", storage, local, body = mainBestBody, best, tracks = TRACKS, globals, excerpt, part,
 } = {}) {
   return loadPage(mainHtml, [inlineScript(mainHtml), searchJs], {
     path: "/",
@@ -556,6 +556,7 @@ function loadMain({
           }));
       }
       if (url.pathname === "/api/anysong/excerpt" && excerpt) return excerpt(url.searchParams, init);
+      if (url.pathname === "/api/anysong/part" && part) return part(url.searchParams, init);
       if (url.pathname === "/api/anysong/search") return json(200, { tracks });
       if (url.pathname === "/api/preview") {
         return json(200, { ok: true, preview: PREVIEW, cover: COVER });
@@ -1811,8 +1812,8 @@ test("any part of the song: a file is cut in the browser and only the picked spa
   page.document.querySelector("#part-open").click();
   // The preview stays the first source; a tab's sound needs Chromium on a computer.
   assert.deepEqual(sourceButtons(page).map((button) => button.textContent),
-    ["The 30-second preview", "A file of the song"]);
-  assert.deepEqual(sourceButtons(page).map((button) => button.getAttribute("aria-pressed")), ["true", "false"]);
+    ["The 30-second preview", "A file of the song", "Any part of the whole song"]);
+  assert.deepEqual(sourceButtons(page).map((button) => button.getAttribute("aria-pressed")), ["true", "false", "false"]);
   assert.equal(page.text("#part-panel .part-intro"), `New · beta ${PART_INTRO}`);
 
   sourceButtons(page)[1].click();
@@ -1988,7 +1989,8 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   await waitFor(() => shown(page));
   page.document.querySelector("#part-open").click();
   assert.deepEqual(sourceButtons(page).map((button) => button.textContent),
-    ["The 30-second preview", "Any part, from YouTube or another tab experimental", "A file of the song"]);
+    ["The 30-second preview", "Any part, from YouTube or another tab experimental", "A file of the song",
+      "Any part of the whole song"]);
   sourceButtons(page)[1].click();
   assert.match(page.text("#part-panel .part-intro"), /^Experimental Soundalike holds only a 30-second preview of each song\./);
   assert.deepEqual(page.texts("#part-panel .clip-steps li").map((step) => step.slice(0, 28)),
@@ -2057,6 +2059,69 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   assert.equal(posts[0].params.get("id"), String(AMANGA_ID));
   await waitFor(() => page.text("#part-chip") === "Matching your clip (0:15–0:30 of your capture) · whole preview");
   assert.deepEqual(page.errors, []);
+});
+
+test("any part of the whole song: the server cuts it, and the page sends only the song and two times", async () => {
+  const requests = [];
+  const part = (params) => {
+    requests.push(Object.fromEntries(params));
+    if (params.get("info")) return json(200, { ok: true, duration: 215, min_s: 10, max_s: 30 });
+    return json(200, { ...clipBody(params), fetch: { source: "youtube" } });
+  };
+  const audio = fakeWebAudio();
+  const { page, posts } = loadClips({ audio, part });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  assert.equal(sourceButtons(page).at(-1).textContent, "Any part of the whole song");
+  sourceButtons(page).at(-1).click();
+  await waitFor(() => page.document.querySelector("#part-span"));
+  assert.deepEqual(requests, [{ id: String(AMANGA_ID), info: "1" }]);
+  // The timeline is the whole song's length, as the server gives it; there is nothing to play here.
+  assert.deepEqual(page.texts("#part-panel .part-ticks span"), ["0:00", "0:54", "1:48", "2:41", "3:35"]);
+  assert.equal(page.document.querySelector("#part-play"), null);
+  assert.deepEqual(page.texts("#part-panel .part-lengths button"), ["10 s", "15 s", "20 s"]);
+  key(page, "End");
+  page.document.querySelectorAll("#part-panel .part-lengths button")[2].click();
+  assert.equal(page.text("#part-label"), "3:15–3:35 of the song · 20 s");
+
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => requests.length === 2);
+  await waitFor(() => page.text("#part-chip") === "Matching 3:15–3:35 of the song · whole preview");
+  // No audio is cut or encoded in the page and nothing is posted.
+  assert.deepEqual(requests[1], { k: "20", lang: "same", id: String(AMANGA_ID), start: "195", end: "215" });
+  assert.equal(posts.length, 0);
+  assert.deepEqual(audio.rendered, []);
+  assert.deepEqual(audio.encoded.created, []);
+
+  // The language switch asks for the same part again.
+  await waitFor(() => shown(page));
+  page.document.querySelector("#language-toggle").click();
+  await waitFor(() => requests.length === 3);
+  assert.deepEqual(requests[2], { ...requests[1], lang: "all" });
+  assert.deepEqual(page.errors, []);
+});
+
+test("a song the server cannot cut says so, keeps the clip entry, and a missing service is no error", async () => {
+  const refuse = (params) =>
+    params.get("info")
+      ? json(200, { ok: true, duration: 215, min_s: 10, max_s: 30 })
+      : json(404, { ok: false, error: "no recording of this song could be verified against its preview" });
+  const { page } = loadClips({ part: refuse });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  sourceButtons(page).at(-1).click();
+  await waitFor(() => page.document.querySelector("#part-span"));
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => /couldn't find a recording of this song/.test(page.text("#matches") || page.text("#out") || ""));
+  // A refusal about this one song does not turn the page's clip entry off.
+  assert.equal(page.kept.get(CLIP_ADVERT_KEY), JSON.stringify(EXCERPT_ADVERT));
+
+  const missing = loadClips();
+  await waitFor(() => shown(missing.page));
+  missing.page.document.querySelector("#part-open").click();
+  sourceButtons(missing.page).at(-1).click();
+  await waitFor(() => /can't cut parts from this song's recording/.test(missing.page.text("#clip-status")));
+  assert.equal(missing.page.document.querySelector("#part-span"), null);
 });
 
 test("without the MP3 encoder no clip is sent, and the page says so", async () => {

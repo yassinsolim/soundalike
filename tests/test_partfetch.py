@@ -1,0 +1,248 @@
+import io
+import json
+import shutil
+import sys
+import urllib.error
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("scipy")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "part-fetch"))
+
+import partfetch  # noqa: E402
+import server  # noqa: E402
+from partfetch import PartError  # noqa: E402
+
+needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="no ffmpeg")
+
+
+def test_a_recording_is_found_by_its_preview_wherever_it_lies_and_whatever_its_polarity():
+    rng = np.random.default_rng(7)
+    source = rng.normal(size=8000 * 17)
+    found = partfetch.align(source, -source[8000 * 6:8000 * 13])
+    assert found["preview_offset_s"] == 6 and found["peak"] > 0.99999 and found["signed_peak"] < 0
+
+
+def test_another_recording_a_partial_overlap_and_silence_do_not_verify():
+    rng = np.random.default_rng(8)
+    assert partfetch.align(rng.normal(size=8000 * 15), rng.normal(size=8000 * 6))["peak"] < partfetch.VERIFY_PEAK
+    preview, source = rng.normal(size=8000 * 7), rng.normal(size=8000 * 12)
+    source[-8000:] = preview[:8000]  # only the last second of the source holds the start of the preview
+    assert partfetch.align(source, preview)["peak"] < partfetch.VERIFY_PEAK
+    assert partfetch.align(np.zeros(8000 * 12), np.zeros(8000 * 6))["peak"] == 0
+    with pytest.raises(ValueError):
+        partfetch.align(np.ones(8000 * 10), np.ones(8000))
+
+
+@needs_ffmpeg
+def test_the_cut_is_exactly_the_requested_part(tmp_path):
+    import soundfile as sf
+    rng = np.random.default_rng(10)  # no repeats: a shifted cut would not correlate
+    source = tmp_path / "source.wav"
+    sf.write(source, rng.normal(0, 0.08, size=(44100 * 22, 2)).astype("float32"), 44100, subtype="PCM_16")
+    out = tmp_path / "out.wav"
+    partfetch.encode_part(source, 7.125, 18.125, out)
+    audio, rate = sf.read(out)
+    assert (rate, audio.ndim, len(audio), sf.info(out).subtype) == (24000, 1, 11 * 24000, "PCM_16")
+    where = partfetch.align(partfetch.load8(source), partfetch.load8(out))
+    assert abs(where["preview_offset_s"] - 7.125) < 0.002 and where["peak"] > 0.8
+
+
+@needs_ffmpeg
+def test_a_part_outside_the_recording_is_refused_and_leaves_no_file(tmp_path):
+    import soundfile as sf
+    source, out = tmp_path / "s.wav", tmp_path / "o.wav"
+    sf.write(source, np.zeros((44100 * 12, 2)), 44100)
+    for start, end in [(-1, 10), (2, 13), (0, 9), (float("nan"), 10)]:
+        with pytest.raises(ValueError):
+            partfetch.encode_part(source, start, end, out)
+        assert not out.exists()
+
+
+@needs_ffmpeg
+def test_a_recording_a_little_shorter_than_the_catalog_says_is_cut_at_its_end(tmp_path):
+    import soundfile as sf
+    source, out = tmp_path / "s.wav", tmp_path / "o.wav"
+    sf.write(source, np.random.default_rng(1).normal(0, 0.05, size=(44100 * 100, 2)).astype("float32"), 44100)
+    partfetch._cut(source, 75, 105, out)  # asked for 30 s from 1:15 in a song the recording ends 5 s early
+    assert sf.info(out).duration == pytest.approx(25, abs=0.01)
+    partfetch._cut(source, 95, 105, out)  # what is left is under 10 s: the span moves earlier
+    assert sf.info(out).duration == pytest.approx(10, abs=0.01)
+
+
+def _track(**kw):
+    return {"id": 5, "title": "Song", "artist": {"name": "Band"}, "duration": 200, "preview": "x"} | kw
+
+
+@pytest.mark.parametrize("start,end", [(0, 9), (10, 41), (30, 20), (float("nan"), 20), (190, 205)])
+def test_the_part_must_be_ten_to_thirty_seconds_inside_the_song(tmp_path, start, end):
+    called = []
+    with pytest.raises(PartError) as err:
+        partfetch.make_part(5, start, end, tmp_path, None, lookup=lambda i: _track(),
+                            preview_fetcher=lambda *a: called.append(a), finder=lambda *a: called.append(a))
+    assert err.value.status == 400 and not called
+
+
+@pytest.mark.parametrize("info", [{"id": 5, "title": "Song", "duration": 0, "preview": "x"},
+                                  {"id": 5, "duration": 200, "preview": "x"}])
+def test_a_song_without_length_or_title_is_not_fetched(tmp_path, info):
+    with pytest.raises(PartError) as err:
+        partfetch.make_part(5, 10, 30, tmp_path, None, lookup=lambda i: info, finder=lambda *a: 1 / 0)
+    assert err.value.status == 404
+
+
+def test_only_deezers_own_preview_host_is_fetched(tmp_path):
+    for url in ["http://cdnt-preview.dzcdn.net/a.mp3", "https://evil.example/a.mp3", "https://x.dzcdn.net.evil.com/a",
+                "file:///etc/passwd", None]:
+        with pytest.raises(PartError) as err:
+            partfetch.fetch_preview({"preview": url}, tmp_path)
+        assert err.value.status == 404
+
+
+class Reply(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class Engine:
+    def __init__(self, reply=None, error=None):
+        self.sent, self.reply, self.error = [], reply or {"ok": True, "results": {}}, error
+
+    def __call__(self, request, timeout=None):
+        self.sent.append(request)
+        if self.error:
+            raise self.error
+        return Reply(json.dumps(self.reply).encode())
+
+
+def service(tmp_path, engine=None, **kw):
+    made = []
+
+    def fake_make(track_id, start, end, cache, navidrome, finder=None):
+        made.append((track_id, start, end))
+        if finder:
+            finder("Band Song", None, cache, 200.0, navidrome)
+        return b"RIFFwav", {"source": "youtube", "id": "abc", "seconds": end - start}
+
+    svc = server.Service("http://engine:1", tmp_path, None, make=fake_make, opener=engine or Engine(), **kw)
+    return svc, made
+
+
+def test_a_part_goes_to_the_engine_with_the_track_as_seed_and_comes_back_with_its_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "resolve", lambda *a: (tmp_path / "x", {"source": "youtube"}))
+    engine = Engine()
+    svc, made = service(tmp_path, engine)
+    status, body = svc.part("id=5&start=60&end=80&k=7&lang=all&scene=0&dedupe=1", "1.2.3.4", "9.9.9.9")
+    assert status == 200 and made == [(5, 60.0, 80.0)]
+    assert body["ok"] and body["fetch"]["source"] == "youtube" and "engine_s" in body["fetch"]
+    sent = engine.sent[0]
+    assert sent.get_method() == "POST" and sent.data == b"RIFFwav"
+    assert sent.headers["Content-type"] == "audio/wav" and sent.headers["Cf-connecting-ip"] == "9.9.9.9"
+    query = dict(p.split("=") for p in sent.full_url.split("?")[1].split("&"))
+    assert query == {"id": "5", "k": "7", "lang": "all", "scene": "0", "dedupe": "1"}
+
+
+@pytest.mark.parametrize("query", [
+    "start=60&end=80", "id=abc&start=60&end=80", "id=0&start=60&end=80", "id=5&end=80", "id=5&start=60",
+    "id=5&start=nan&end=80", "id=5&start=-1&end=20", "id=5&start=60&end=80&k=0", "id=5&start=60&end=80&k=51",
+    "id=5&start=60&end=80&lang=fr", "id=5&start=60&end=80&scene=2"])
+def test_bad_requests_are_refused_before_anything_is_fetched(tmp_path, query):
+    svc, made = service(tmp_path)
+    with pytest.raises(PartError) as err:
+        svc.part(query, "c")
+    assert err.value.status == 400 and not made
+
+
+def test_nothing_a_client_adds_reaches_the_engine(tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "resolve", lambda *a: (tmp_path / "x", {"source": "youtube"}))
+    engine = Engine()
+    svc, _ = service(tmp_path, engine)
+    svc.part("id=5&start=60&end=80&title=x&artist=y&isrc=z&url=http://evil", "c")
+    assert "title" not in engine.sent[0].full_url and "evil" not in engine.sent[0].full_url
+
+
+def test_one_listener_is_limited_and_a_full_service_says_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "resolve", lambda *a: (tmp_path / "x", {"source": "youtube"}))
+    now = [0.0]
+    svc, made = service(tmp_path, per_min=6, clock=lambda: now[0])
+    codes = []
+    for _ in range(4):
+        try:
+            codes.append(svc.part("id=5&start=60&end=80", "same")[0])
+        except PartError as exc:
+            codes.append(exc.status)
+    assert codes == [200, 200, 429, 429]  # a burst of two, then 6 a minute
+    assert svc.part("id=5&start=60&end=80", "other")[0] == 200
+    now[0] += 11
+    assert svc.part("id=5&start=60&end=80", "same")[0] == 200
+    svc.active.acquire()
+    svc.active.acquire()
+    with pytest.raises(PartError) as err:
+        svc.part("id=5&start=60&end=80", "third")
+    assert err.value.status == 503
+
+
+@pytest.mark.parametrize("raised,status", [
+    (urllib.error.HTTPError("u", 413, "x", {}, io.BytesIO(b'{"error": "too large"}')), 413),
+    (urllib.error.HTTPError("u", 422, "x", {}, io.BytesIO(b'{"error": "silent"}')), 422),
+    (urllib.error.HTTPError("u", 500, "x", {}, io.BytesIO(b"<html>")), 502),
+    (urllib.error.URLError("down"), 502)])
+def test_what_the_engine_refuses_is_passed_on_and_a_dead_engine_is_a_bad_gateway(tmp_path, monkeypatch, raised, status):
+    monkeypatch.setattr(partfetch, "resolve", lambda *a: (tmp_path / "x", {"source": "youtube"}))
+    svc, _ = service(tmp_path, Engine(error=raised))
+    with pytest.raises(PartError) as err:
+        svc.part("id=5&start=60&end=80", "c")
+    assert err.value.status == status
+
+
+def test_the_recording_that_verified_serves_the_next_part_without_searching(tmp_path, monkeypatch):
+    audio = tmp_path / "rec.audio"
+    audio.write_bytes(b"x")
+    searches = []
+    monkeypatch.setattr(partfetch, "resolve", lambda *a: searches.append(a) or (audio, {"source": "navidrome"}))
+    svc, _ = service(tmp_path)
+    svc.part("id=5&start=10&end=30", "a")
+    svc.part("id=5&start=100&end=120", "b")
+    assert len(searches) == 1
+    audio.unlink()  # gone from the cache: found again
+    svc.part("id=5&start=100&end=120", "c")
+    assert len(searches) == 2
+
+
+def test_a_client_can_ask_for_the_songs_length_before_offering_a_timeline(tmp_path):
+    svc, made = service(tmp_path, lookup=lambda i: _track(duration=215))
+    status, body = svc.part("id=5&info=1", "c")
+    assert (status, body) == (200, {"ok": True, "duration": 215, "min_s": 10, "max_s": 30}) and not made
+    svc2, _ = service(tmp_path, lookup=lambda i: _track(duration=0))
+    with pytest.raises(PartError) as err:
+        svc2.part("id=5&info=1", "c")
+    assert err.value.status == 404
+    svc3, _ = service(tmp_path, lookup=lambda i: _track())
+    for _ in range(10):
+        svc3.part("id=5&info=1", "burst")
+    with pytest.raises(PartError) as err:
+        svc3.part("id=5&info=1", "burst")
+    assert err.value.status == 429
+
+
+def test_info_asks_deezer_once_for_a_song_within_ten_minutes(tmp_path):
+    asked = []
+    svc, _ = service(tmp_path, lookup=lambda i: asked.append(i) or _track(duration=215))
+    for _ in range(5):
+        svc.part("id=5&info=1", "c")
+    assert asked == [5]
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("length", [10, 25, 28.5, 30])
+def test_a_part_is_exactly_its_length_in_samples(tmp_path, length):
+    import soundfile as sf
+    source, out = tmp_path / "s.wav", tmp_path / "o.wav"
+    sf.write(source, np.random.default_rng(2).normal(0, 0.05, size=(44100 * 60, 2)).astype("float32"), 44100)
+    partfetch.encode_part(source, 5, 5 + length, out)
+    assert sf.info(out).frames == round(length * 24000)

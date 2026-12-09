@@ -1,0 +1,36 @@
+[Unit]
+Description=Soundalike part-fetch (any part of any song, for clients that cannot send audio)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=partfetch
+Group=partfetch
+EnvironmentFile=/etc/soundalike/part-fetch.env
+WorkingDirectory=/opt/soundalike-part-fetch
+# PART_FETCH_HOST (this host's LAN address) and PART_FETCH_ENGINE (the engine's URL) are set in the env file above,
+# like the engine unit's ANYSONG_HOST, so no address is kept in the repository.
+ExecStart=/opt/soundalike-part-fetch/venv/bin/python server.py --host ${PART_FETCH_HOST} --port 8791 \
+  --cache /var/cache/soundalike-part-fetch --engine ${PART_FETCH_ENGINE} --cors-origin "*" \
+  --client-ip-header CF-Connecting-IP --per-min 6 --max-active 2
+# Root-only password file, handed over as a systemd credential: the service user cannot read it itself.
+LoadCredential=navidrome-password:/etc/soundalike/part-fetch.navidrome-password
+Environment=NAVIDROME_PASSWORD_FILE=%d/navidrome-password
+Environment=XDG_CACHE_HOME=/var/cache/soundalike-part-fetch/xdg
+Restart=on-failure
+RestartSec=5
+CacheDirectory=soundalike-part-fetch
+CacheDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
