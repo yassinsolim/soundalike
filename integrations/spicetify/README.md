@@ -138,7 +138,7 @@ whole song.
   matched; nothing is stored. It takes 4 to 9 seconds, and if no recording of
   the song can be verified the page says so. The choice shows only while the
   service is up; the chip then reads "Matching 3:15–3:35 of the song". "Play
-  this part" is for the preview only. Needs the next runtime after 2.16.0.
+  this part" is for the preview only. Needs runtime 2.17.0.
 
 ## Show more, Recent, and coming back to a list
 
