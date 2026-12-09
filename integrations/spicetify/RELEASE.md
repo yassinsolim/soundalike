@@ -10,7 +10,7 @@ runtime releases.
 
 | Feed | Key id | Read by | State |
 | --- | --- | --- | --- |
-| `releases/stable-2.json` | `2026-11` | bootstraps pinned from 2026-11-23 on | current; sequences continue from 21 |
+| `releases/stable-2.json` | `2026-11` | bootstraps pinned from 2026-11-23 on | current; sequences continue from 23 |
 | `releases/stable.json` | first key | bootstraps pinned before 2026-11-23 | frozen at sequence 20, runtime 2.13.0 |
 
 The first signing key was lost in 2026-11, and no copy of it exists. Nothing
@@ -65,8 +65,8 @@ the already verified SHA-256.
    node integrations/spicetify/tools/sign-release.cjs `
      --runtime-file integrations/spicetify/soundalike.js `
      --runtime-url "https://raw.githubusercontent.com/yassinsolim/soundalike/$env:RUNTIME_COMMIT/integrations/spicetify/soundalike.js" `
-     --version 2.16.0 `
-     --sequence 22 `
+     --version 2.17.0 `
+     --sequence 23 `
      --out integrations/spicetify/releases/stable-2.json
    ```
 
