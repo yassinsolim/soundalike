@@ -254,8 +254,9 @@ def resident_host_tables(budget_bytes: int, reserve_bytes: int = RESIDENT_RESERV
 def available_memory(meminfo: str | Path = "/proc/meminfo", self_cgroup: str | Path = "/proc/self/cgroup",
                      cgroup_root: str | Path = "/sys/fs/cgroup") -> int | None:
     """Bytes this process can still take for good: the least of the system's MemAvailable (a container's own, under
-    lxcfs) and the room left under its cgroup v2 ``memory.max``, page cache counted as free because it can be
-    reclaimed. None where neither is known (no /proc, as on Windows)."""
+    lxcfs) and the room left under the cgroup v2 ``memory.max`` of its group and of every ancestor it can see, page
+    cache counted as free because it can be reclaimed (shared memory is not: it is in ``file`` but swap-backed). None
+    where neither is known (no /proc, as on Windows)."""
     room = []
     try:
         for line in Path(meminfo).read_text().splitlines():
@@ -266,22 +267,28 @@ def available_memory(meminfo: str | Path = "/proc/meminfo", self_cgroup: str | P
         pass
     try:
         line = next(x for x in Path(self_cgroup).read_text().splitlines() if x.startswith("0::"))
-        group = Path(cgroup_root) / line[3:].strip().lstrip("/")
-        limit = (group / "memory.max").read_text().strip()
-        if limit != "max":
-            stat = dict(x.split()[:2] for x in (group / "memory.stat").read_text().splitlines() if x.strip())
-            held = int((group / "memory.current").read_text()) - int(stat.get("file", 0))
-            room.append(int(limit) - held)
+        root = Path(cgroup_root)
+        group = root / line[3:].strip().lstrip("/")
+        while True:
+            limit = (group / "memory.max").read_text().strip() if (group / "memory.max").exists() else "max"
+            if limit != "max":
+                stat = dict(x.split()[:2] for x in (group / "memory.stat").read_text().splitlines() if x.strip())
+                cache = max(0, int(stat.get("file", 0)) - int(stat.get("shmem", 0)))
+                room.append(int(limit) - (int((group / "memory.current").read_text()) - cache))
+            if group == root or group.parent == group:
+                break
+            group = group.parent
     except (OSError, ValueError, IndexError, StopIteration):
         pass
     return min(room) if room else None
 
 
 def _host_buffer(nbytes: int) -> tuple[mmap.mmap | None, np.ndarray]:
-    """``nbytes`` of page-aligned host memory as uint8: an anonymous memory map where this process can advise the
-    system on it (Linux: left out of child processes, in huge pages where it can be), else a numpy allocation."""
+    """``nbytes`` of page-aligned host memory as uint8: a private anonymous memory map (the process's own anonymous
+    memory, not shared memory) where this process can advise the system on it (Linux: left out of child processes,
+    in huge pages where it can be), else a numpy allocation."""
     if hasattr(mmap, "MADV_DONTFORK"):
-        mem = mmap.mmap(-1, max(nbytes, 1))
+        mem = mmap.mmap(-1, max(nbytes, 1), flags=mmap.MAP_PRIVATE)
         for advice in ("MADV_DONTFORK", "MADV_HUGEPAGE"):
             try:
                 mem.madvise(getattr(mmap, advice))
@@ -445,7 +452,7 @@ class HostTable:
         if self._resident is not None:
             for s in range(0, len(self), self.rows):
                 block = torch.from_numpy(self._resident[s:s + self.rows])
-                yield s, block.to(self.device) if cuda else block.clone()
+                yield s, block.clone() if self.device.type == "cpu" else block.to(self.device)
             return
         if not self.threads:
             for s in range(0, len(self), self.rows):

@@ -453,7 +453,23 @@ def test_available_memory_is_the_least_of_the_system_and_the_cgroup(tmp_path):
     assert serve.available_memory(*paths) == 5_000_000 - (3_000_000 - 1_500_000)
     (group / "memory.max").write_text("max\n")
     assert serve.available_memory(*paths) == 4000 * 1024
+    # An unlimited group under a limited ancestor: the ancestor's room counts, and its shared memory (in "file",
+    # but swap-backed, as resident tables in a shared map would be) is not reclaimable cache.
+    (group.parent / "memory.max").write_text("4000000\n")
+    (group.parent / "memory.current").write_text("3000000\n")
+    (group.parent / "memory.stat").write_text("anon 2000000\nfile 1000000\nshmem 600000\n")
+    assert serve.available_memory(*paths) == 4_000_000 - (3_000_000 - 400_000)
     assert serve.available_memory(tmp_path / "x", tmp_path / "x", tmp_path / "x") is None
+
+
+def test_resident_blocks_go_to_the_tables_device(tmp_path, resident):
+    np.save(tmp_path / "t.npy", np.zeros((20, 3), np.float32))
+    resident()
+    table = serve.HostTable(tmp_path / "t.npy", "meta", rows=8)  # stands in for an accelerator other than CUDA
+    assert table.resident
+    assert [(s, len(b), b.device.type) for s, b in table.blocks()] == [(0, 8, "meta"), (8, 8, "meta"), (16, 4, "meta")]
+    assert table[[1, 2]].device.type == "meta"
+    table.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
