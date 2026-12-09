@@ -222,7 +222,7 @@ class HostTable:
     hold. The numbers are the stored ones, so whatever is computed from the blocks is what the table on the device
     would give.
 
-    With ``threads`` (default: 3 for a CUDA device, none otherwise), reader threads fill a few buffers of ``rows``
+    With ``threads`` (default: 6 for a CUDA device, none otherwise), reader threads fill a few buffers of ``rows``
     rows, page-locked for CUDA, ahead of the consumer (with ``os.preadv`` where it exists, see ``RowFile``; else from
     a memory map), so the copy to the card is not held up by the file reads. One consumer at a time."""
 
@@ -230,7 +230,7 @@ class HostTable:
         self.mm = np.load(path, mmap_mode="r")
         self.shape, self.dtype = tuple(self.mm.shape), getattr(torch, self.mm.dtype.name)
         self.device, self.rows = torch.device(device), int(rows)
-        self.threads = (3 if self.device.type == "cuda" else 0) if threads is None else int(threads)
+        self.threads = (6 if self.device.type == "cuda" else 0) if threads is None else int(threads)
         self.row_bytes = int(np.prod(self.shape[1:], dtype=np.int64)) * self.mm.dtype.itemsize
         self.fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)) if hasattr(os, "preadv") else None
         self._buffers: list[torch.Tensor] | None = None
