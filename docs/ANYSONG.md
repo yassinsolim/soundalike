@@ -603,7 +603,7 @@ parameter (400 or 404) is asked once more without it.
     Listeners also play, no share link, and a clip the server names as a catalog song takes that song as its
     seed. Firefox and Safari share no tab audio, so they get the file source only; a browser without WebAudio
     gets neither.
-- **Spotify extension** (runtime 2.16.0; the whole-song choice needs the next runtime): the same control in the
+- **Spotify extension** (runtime 2.16.0; the whole-song choice needs 2.17.0): the same control in the
   page's header, drawn with the theme's colours. A second choice, **Any part of the whole song**, uses the part
   service ([`services/part-fetch`](../services/part-fetch/README.md)): its timeline is the song's length
   (`?info=1`), Apply asks `GET /api/anysong/part?id&start&end`, saved lists are kept per span
