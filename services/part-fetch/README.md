@@ -5,7 +5,10 @@
 The website can cut a clip from a file or a shared tab. The Spotify extension and the phone apps cannot read the
 audio of the song they play, so for them the server fetches it: it finds a recording of the Deezer track (the
 music library first, YouTube second), checks that it is the catalog's own recording (the 30 s preview must be
-found in it, correlation of at least 0.5; otherwise 404), cuts seconds `start` to `end` (10 to 30 s, on the
+found in it, correlation of at least 0.5, `fetch.verified: true`). When no hit verifies, the first YouTube hit of
+the right length (within 2 s) whose title names no other version (live, cover, remix, karaoke...) is used and the
+answer says `fetch.verified: false`: Deezer's master of a song is often not the one on YouTube (Plastic Love: every
+upload scored 0.03 to 0.1), and the clients mark it "unverified recording". With no such hit: 404. It cuts seconds `start` to `end` (10 to 30 s, on the
 whole song's timeline), gives the cut the catalog's encode (LAME MP3, 128 kbit/s, both channels, 44.1 kHz; the
 sound model hears it, see `ENCODE_REPORT.md` in the anysong-lab: rank 1 at 22 % without it, 97 % with it) and
 sends it to the engine's `POST /api/anysong/excerpt` with the track as its seed. The engine's answer comes back

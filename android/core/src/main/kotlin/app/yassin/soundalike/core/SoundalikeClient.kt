@@ -118,7 +118,8 @@ class SoundalikeClient(
         while (true) {
             val response = http.get(url, 60_000, headers)
             when (response.status) {
-                200 -> return finish(parseAnysong(response.body, seed.copy(deezerId = deezerId))).copy(songPart = part, part = null)
+                200 -> return finish(parseAnysong(response.body, seed.copy(deezerId = deezerId)))
+                    .copy(songPart = part, part = null, unverified = parseJsonObject(response.body)?.obj("fetch")?.get("verified")?.toString() == "false")
                 503 -> if (attempt++ < 2) { kotlinx.coroutines.delay(1_500L * attempt); continue } else throw SoundalikeError.Server(503)
                 404 -> throw SoundalikeError.NoRecording()
                 429 -> throw SoundalikeError.RateLimited(response.retryAfterSeconds)

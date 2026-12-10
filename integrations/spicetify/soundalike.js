@@ -134,6 +134,9 @@
   const PART_SONG_NOTE =
     "Best matches, Listeners also play and Melody match follow the part; Sounds like always uses the whole song. " +
     "Soundalike fetches a recording to cut the part from and stores nothing.";
+  const PART_UNVERIFIED_NOTE =
+    "Soundalike couldn't check this recording against the preview, so it is probably another master of the song, " +
+    "and the part may sit a little earlier or later than you picked.";
   // An excerpt can take about 45 s at worst (two engine waits of 20 s).
   const PART_TIMEOUT_MS = 60000;
   const PART_PLAY_TITLE =
@@ -1102,6 +1105,8 @@
         );
       }
       const data = compactBestMatches(body);
+      // Cut from a recording the service could not check against the preview (another master, usually).
+      if (body?.fetch?.verified === false) data.unverified = true;
       if (!bestRows(data).length) {
         throw bestMatchesError(0, "No best matches came back for this part.");
       }
@@ -1681,8 +1686,11 @@
   function partChipMarkup(state, view) {
     const label = state.song ? songSpanLabel(state.song) : state.part ? spanLabel(state, state.part) : "";
     if (!label) return "";
+    const unverified = state.song && state.best?.data?.unverified
+      ? ` · <span class="sa-part-unverified" title="${esc(PART_UNVERIFIED_NOTE)}">unverified recording</span>`
+      : "";
     return `<div class="sa-part-chip" role="status"><span>Matching ${esc(label)}` +
-      `${view === "sounds" ? " (not on Sounds like)" : ""}</span> · ` +
+      `${view === "sounds" ? " (not on Sounds like)" : ""}</span>${unverified} · ` +
       `<button class="sa-part-clear" type="button" title="Match the whole preview again">whole preview</button></div>`;
   }
 

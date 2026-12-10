@@ -563,8 +563,9 @@ parameter (400 or 404) is asked once more without it.
   has its own cached answer. A newly picked song always starts from its whole preview.
   - **Any part of the whole song (all clients).** `GET /api/anysong/part?id=<Deezer id>&start=&end=[&k&lang&scene&dedupe]`
     (10 to 30 s of the song) is answered by the part service on the media host: it finds a recording (the music
-    library first, then YouTube through yt-dlp), requires that it contains the catalog preview (correlation of at
-    least 0.5, else 404), cuts the part, applies the catalog's MP3 pass, and has the engine match it. It answers like
+    library first, then YouTube through yt-dlp), prefers one that contains the catalog preview (correlation of at
+    least 0.5; `fetch.verified` true), else uses the first YouTube hit of the right length with no other-version word
+    in its title and says `fetch.verified: false` (clients show "unverified recording"; none at all: 404), cuts the part, applies the catalog's MP3 pass, and has the engine match it. It answers like
     `similar` plus a `fetch` field (`source` is `library` or `youtube`); `info=1` gives the song's length for a
     timeline. Limits: 6 parts a minute per listener, 2 at once, recordings up to 20 minutes. About 5 to 9 s.
   - **Any part of the song (website only).** The preview is all Soundalike holds, so any other part has to come

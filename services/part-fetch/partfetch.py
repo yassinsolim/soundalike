@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -219,17 +220,29 @@ class Navidrome:
         return dest
 
 
+# Titles of other versions of a song: a hit with one of these words is not used unmatched unless the search asked for it.
+OTHER_VERSION = re.compile(r"\b(cover|live|remix|karaoke|instrumental|sped\s*up|slowed|nightcore|reverb|8d|acoustic|"
+                           r"lofi|lo-fi|tutorial|lesson|reaction|mashup|medley|version)\b|ライブ|カバー", re.I)
+
+
 def resolve(query: str, preview: np.ndarray, cache: Path, duration: float | None, navidrome: Navidrome | None,
             ) -> tuple[Path, dict]:
     """A recording of the song that is the catalog's preview: the music library's first, then YouTube's. A
-    search hit counts only when its length is within two seconds of ``duration`` and the preview is found in it."""
+    search hit counts as verified when its length is within two seconds of ``duration`` and the preview is found in
+    it. When no hit verifies, the first YouTube hit of the right length whose title names no other version (live,
+    cover, remix...) is used, marked ``verified: false``: Deezer's master of a song is often not the one on YouTube,
+    and the part is then cut from another master of the same song."""
     rejected: list[dict] = []
+    unmatched: list[tuple[Path, dict]] = []
 
     def verify(path: Path, metadata: dict):
         result = align(load8(path), preview)
         if result["peak"] < VERIFY_PEAK:
+            if metadata.get("source") == "youtube" and not unmatched and not (
+                    OTHER_VERSION.search(metadata.get("title") or "") and not OTHER_VERSION.search(query)):
+                unmatched.append((path, {**metadata, "verified": False, "verification": result}))
             raise ValueError(f"recording not verified (peak {result['peak']:.3f})")
-        return path, {**metadata, "verification": result, "rejected": rejected.copy()}
+        return path, {**metadata, "verified": True, "verification": result, "rejected": rejected.copy()}
 
     def near(length) -> bool:
         return duration is None or (length and abs(float(length) - duration) <= DURATION_TOLERANCE_S)
@@ -277,7 +290,10 @@ def resolve(query: str, preview: np.ndarray, cache: Path, duration: float | None
             return verify(path, {"source": "youtube", "id": video_id, "title": entry.get("title")})
         except (ValueError, OSError, yt_dlp.utils.DownloadError) as exc:
             rejected.append({"source": "youtube", "id": video_id, "reason": str(exc)[:200]})
-    raise PartError(404, "no recording of this song could be verified against its preview")
+    if unmatched:
+        path, metadata = unmatched[0]
+        return path, {**metadata, "rejected": rejected.copy()}
+    raise PartError(404, "no recording of this song could be found for that part")
 
 
 def deezer_track(track_id: int) -> dict:

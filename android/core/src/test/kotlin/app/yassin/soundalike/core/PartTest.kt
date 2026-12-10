@@ -135,6 +135,12 @@ class PartTest {
         assertNull(results.part)
         assertEquals(7L, results.seed.deezerId)
         assertEquals("x", results.matches.single().title)
+        assertEquals(false, results.unverified)
+    }
+
+    @Test fun aRecordingTheServiceCouldNotCheckIsMarkedUnverified() = runTest {
+        val http = Http { url, _, _ -> HttpResponse(200, songAnswer.replace("\"library\"", "\"youtube\",\"verified\":false"), url) }
+        assertEquals(true, SoundalikeClient(http, base).songPart(seed, 7, Part(100, 125)).unverified)
     }
 
     @Test fun thePartServiceSaysWhyItCouldNotHelp() = runTest {

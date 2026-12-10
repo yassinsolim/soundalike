@@ -4104,7 +4104,7 @@ test("Match a part opens a picker in the header, and Apply reloads the hosted li
 });
 
 // The hosted part service cuts a part of the whole song from a recording it finds: GET /api/anysong/part.
-function songPartFetch({ info = { ok: true, duration: 215, min_s: 10, max_s: 30 }, refuse = 0 } = {}) {
+function songPartFetch({ info = { ok: true, duration: 215, min_s: 10, max_s: 30 }, refuse = 0, unverified = false } = {}) {
   const base = partsFetch();
   return async (url) => {
     const params = new URL(url).searchParams;
@@ -4115,6 +4115,7 @@ function songPartFetch({ info = { ok: true, duration: 215, min_s: 10, max_s: 30 
     body.query.source = "excerpt";
     body.query.parts = PARTS_INFO;
     body.results.main = [...body.results.main].reverse();
+    if (unverified) body.fetch = { source: "youtube", verified: false };
     return response(200, body);
   };
 }
@@ -4154,6 +4155,17 @@ test("Match a part can pick any part of the whole song, and Apply asks the part 
   app.partControls.clear.onclick();
   await waitFor(() => !/class="sa-part-chip"/.test(app.currentPage.innerHTML));
   assert.equal(partServiceCalls(app).length, 2);
+});
+
+test("a part cut from a recording the service could not check says so on the chip", async () => {
+  const app = await openPartsPage({ bestFetch: songPartFetch({ unverified: true }) });
+  app.partControls.open.onclick();
+  app.currentPage.querySelectorAll(".sa-part-mode")[1].onclick();
+  await waitFor(() => /aria-label="Match a part of the song"/.test(app.currentPage.innerHTML));
+  app.partControls.apply.onclick();
+  await waitFor(() => /sa-part-unverified/.test(app.currentPage.innerHTML));
+  assert.match(app.currentPage.innerHTML, /Matching 1:05–1:20 of the song/);
+  assert.match(app.currentPage.innerHTML, /<span class="sa-part-unverified" title="[^"]*another master[^"]*">unverified recording<\/span>/);
 });
 
 test("a song the part service cannot cut says so and leaves the preview picker alone", async () => {
