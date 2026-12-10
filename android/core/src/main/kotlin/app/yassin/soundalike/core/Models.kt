@@ -65,6 +65,8 @@ data class SoundalikeResults(
     val part: Part? = null,
     /** The span of the whole song (seconds of the song) these matches are for; null for a preview or a whole preview. */
     val songPart: Part? = null,
+    /** The whole-song part was cut from a recording that could not be checked against the preview (another master). */
+    val unverified: Boolean = false,
 )
 
 sealed class SoundalikeError(message: String) : Exception(message) {

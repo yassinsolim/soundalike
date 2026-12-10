@@ -73,6 +73,9 @@
     "Soundalike hears a 30-second preview. Pick the part of it you care about.";
   const partTabsNote =
     "All three tabs follow the part. Listeners also play still starts from the whole song's listeners; only how close each song sounds follows the part.";
+  const unverifiedNote =
+    "Soundalike couldn't check this recording against the preview, so it is probably another master of the song, " +
+    "and the part may sit a little earlier or later than you picked.";
   const partPlaceNote =
     "Song times assume the preview sits where previews usually do; in a few songs it is elsewhere.";
   const partKeysNote =
@@ -1447,10 +1450,15 @@
       return;
     }
     const heard = picked.clip ? "" : heardText(picked);
+    // Cut from a recording that could not be checked against the preview: another master of the song, usually.
+    const unverified = picked.clip?.span && picked.body?.fetch?.verified === false;
     // Without a song there is no preview to go back to.
     const whole = Boolean(picked.seed.id);
     chip.innerHTML =
       `<span id="part-chip-text"${heard ? ` title="${esc(heard)}"` : ""}>Matching ${esc(label)}</span>` +
+      (unverified
+        ? ` <span id="part-chip-note" title="${esc(unverifiedNote)}">· unverified recording</span>`
+        : "") +
       ` · <button type="button" id="part-clear" title="${
         whole ? "Match the whole preview again" : "Clear your clip"
       }">${whole ? "whole preview" : "clear"}</button>`;

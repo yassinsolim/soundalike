@@ -148,7 +148,12 @@ fun PartControl(
             } else {
                 AssistChip(
                     onClick = { open = true },
-                    label = { Text("Matching ${if (matchedSong != null) Parts.label(matchedSong, Parts.songLimits(0)) else Parts.label(matched!!, limits)}") },
+                    label = {
+                        Text(
+                            "Matching ${if (matchedSong != null) Parts.label(matchedSong, Parts.songLimits(0)) else Parts.label(matched!!, limits)}" +
+                                if (results.unverified) " · unverified recording" else ""
+                        )
+                    },
                 )
                 TextButton(onClick = { onMatch(null) }) { Text("Whole preview") }
             }

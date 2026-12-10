@@ -246,3 +246,62 @@ def test_a_part_is_exactly_its_length_in_samples(tmp_path, length):
     sf.write(source, np.random.default_rng(2).normal(0, 0.05, size=(44100 * 60, 2)).astype("float32"), 44100)
     partfetch.encode_part(source, 5, 5 + length, out)
     assert sf.info(out).frames == round(length * 24000)
+
+
+def _youtube(monkeypatch, tmp_path, hits, peaks):
+    """A fake YouTube: ``hits`` are (id, length, title) search results; ``peaks`` maps id to its verification score."""
+    import sys
+    import types
+
+    class DownloadError(Exception):
+        pass
+
+    class YoutubeDL:
+        def __init__(self, options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"entries": [{"id": i, "duration": d, "title": t} for i, d, t in hits]}
+
+    module = types.SimpleNamespace(YoutubeDL=YoutubeDL, utils=types.SimpleNamespace(DownloadError=DownloadError))
+    monkeypatch.setitem(sys.modules, "yt_dlp", module)
+    monkeypatch.setattr(partfetch, "cached_download", lambda cache, key, download: tmp_path / key.split(":")[1])
+    monkeypatch.setattr(partfetch, "load8", lambda path: path.name)
+    monkeypatch.setattr(partfetch, "align", lambda source, preview: {"peak": peaks[source], "preview_offset_s": 0.0})
+
+
+def _find(tmp_path, query="Band Song"):
+    return partfetch.resolve(query, None, tmp_path, 200.0, None)
+
+
+def test_a_recording_that_does_not_verify_is_used_marked_unverified_when_it_is_the_right_length(tmp_path, monkeypatch):
+    _youtube(monkeypatch, tmp_path, [("aaaaaaaaaaa", 201, "Band - Song (Live)"), ("bbbbbbbbbbb", 200, "Band - Song (Audio)"),
+                                     ("ccccccccccc", 199, "Band - Song")],
+             {"aaaaaaaaaaa": 0.03, "bbbbbbbbbbb": 0.03, "ccccccccccc": 0.04})
+    path, meta = _find(tmp_path)
+    # The live version is passed over; the first plain hit is taken.
+    assert path.name == "bbbbbbbbbbb" and meta["verified"] is False and meta["source"] == "youtube"
+
+
+def test_a_verified_recording_wins_over_an_earlier_unmatched_one(tmp_path, monkeypatch):
+    _youtube(monkeypatch, tmp_path, [("aaaaaaaaaaa", 200, "Band - Song"), ("bbbbbbbbbbb", 200, "Band - Song (Topic)")],
+             {"aaaaaaaaaaa": 0.03, "bbbbbbbbbbb": 0.9})
+    path, meta = _find(tmp_path)
+    assert path.name == "bbbbbbbbbbb" and meta["verified"] is True
+
+
+def test_no_recording_of_the_right_length_and_name_is_still_a_404(tmp_path, monkeypatch):
+    _youtube(monkeypatch, tmp_path, [("aaaaaaaaaaa", 260, "Band - Song"), ("bbbbbbbbbbb", 200, "Band - Song cover")],
+             {"aaaaaaaaaaa": 0.03, "bbbbbbbbbbb": 0.03})
+    with pytest.raises(PartError) as err:
+        _find(tmp_path)
+    assert err.value.status == 404
+    # A search that asks for the live version may be answered with one.
+    path, meta = _find(tmp_path, "Band Song cover")
+    assert path.name == "bbbbbbbbbbb" and meta["verified"] is False

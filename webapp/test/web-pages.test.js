@@ -2101,6 +2101,23 @@ test("any part of the whole song: the server cuts it, and the page sends only th
   assert.deepEqual(page.errors, []);
 });
 
+test("a part cut from a recording the server could not check says so on the chip", async () => {
+  const part = (params) =>
+    params.get("info")
+      ? json(200, { ok: true, duration: 215, min_s: 10, max_s: 30 })
+      : json(200, { ...clipBody(params), fetch: { source: "youtube", verified: false } });
+  const { page } = loadClips({ audio: fakeWebAudio(), part });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  sourceButtons(page).at(-1).click();
+  await waitFor(() => page.document.querySelector("#part-span"));
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => /unverified recording/.test(page.text("#part-chip")));
+  assert.match(page.text("#part-chip"), /^Matching .* of the song · unverified recording · whole preview$/);
+  assert.match(page.document.querySelector("#part-chip-note").title || page.document.querySelector("#part-chip").innerHTML, /another master/);
+  assert.deepEqual(page.errors, []);
+});
+
 test("a song the server cannot cut says so, keeps the clip entry, and a missing service is no error", async () => {
   const refuse = (params) =>
     params.get("info")
