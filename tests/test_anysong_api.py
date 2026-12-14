@@ -3079,6 +3079,50 @@ def test_excerpt_upload_that_stalls_or_has_no_length_is_dropped(excerpt_server, 
     assert post(excerpt_server, "/api/anysong/excerpt", _wav(12))[0] == 200  # the turn was given back
 
 
+@pytest.mark.parametrize("path,size,status", [
+    ("/api/anysong/excerpt", 8 * 2**20, 413),      # over the limit: refused before a byte of the body is read
+    ("/api/anysong/excerpt?k=0", 8 * 2**20, 400),  # within the limit, refused on its parameters
+    ("/api/anysong/similar", 8 * 2**20, 404),      # nothing else takes a body
+    ("/api/anysong/excerpt", None, 411),           # chunked: a body of unknown length
+])
+def test_a_refused_body_that_is_not_read_ends_with_the_answer_not_a_reset(excerpt_server, path, size, status):
+    """A refused body over ``POST_SKIM_BYTES`` (or a chunked one) is not read. Closed at once, the system answers the
+    unread data with a reset, and a proxy that is still sending the body can lose the answer (Caddy gave 502 or an
+    empty reply about half the time). The answer must come with a clean end, and the upload must not be cut off."""
+    import socket
+
+    excerpt_server.service.excerpt_max_bytes = 12 * 2**20 if status == 400 else 600_000
+    head = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\n"
+    if size is None:
+        head += "Transfer-Encoding: chunked\r\n"
+        body = b"10000\r\n" + b"\0" * 65536 + b"\r\n"
+        body = body * 128 + b"0\r\n\r\n"  # 8 MiB in chunks of 64 KiB
+    else:
+        head += f"Content-Length: {size}\r\n"
+        body = b"\0" * size
+    sent = []
+    with socket.create_connection(("127.0.0.1", excerpt_server.server_address[1]), timeout=5) as sock:
+        sock.sendall((head + "\r\n").encode())
+
+        def upload():  # as a proxy does: the body goes on while the answer comes back
+            try:
+                sock.sendall(body)
+                sent.append(True)
+            except OSError:
+                sent.append(False)
+
+        writer = threading.Thread(target=upload)
+        writer.start()
+        answer = b""
+        while chunk := sock.recv(65536):  # a reset ends this with ConnectionResetError
+            answer += chunk
+        writer.join(5)
+    head, _, payload = answer.decode().partition("\r\n\r\n")
+    assert f" {status} " in head.splitlines()[0] and "Connection: close" in head
+    assert json.loads(payload)["ok"] is False
+    assert sent == [True]  # the rest of the body was read, not reset
+
+
 def test_excerpt_requests_leave_no_names_in_the_log(excerpt_server, capsys):
     path = "/api/anysong/excerpt?artist=Secret%20Artist&title=Secret%20Title&id=5"
     assert post(excerpt_server, path, _wav(12))[0] == 200

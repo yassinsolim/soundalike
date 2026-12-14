@@ -86,6 +86,7 @@ import json
 import math
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -225,8 +226,12 @@ EXCERPT_RETRY_SECONDS = 2  # Retry-After of a 503 for an excerpt
 # the two bodies (docs/ANYSONG_EVAL.md, "A clip of any part of the song").
 EXCERPT_SEED_PLAYLISTS = True
 # A refused POST body up to this size (a 30 s clip as the page would send it is 1.4 MB) is read past, so that the
-# client reads the answer instead of a connection reset; a larger one is left unread and the connection closed.
+# client reads the answer instead of a connection reset. A larger one, or one of unknown length (chunked), is not
+# read: the answer ends the connection, which is half-closed and drained for up to LINGER_SECONDS before it closes
+# (``Handler._linger``), because closing with unread data makes the system send a reset, and a proxy still sending
+# the body then loses the answer (Caddy gave a 502 or an empty reply about half the time).
 POST_SKIM_BYTES = 2 * 2**20
+LINGER_SECONDS = 1.0
 _PART = re.compile(r"(\d{1,2}(?:\.\d{1,6})?)-(\d{1,2}(?:\.\d{1,6})?)")
 
 
@@ -2550,19 +2555,26 @@ class Handler(BaseHTTPRequestHandler):
         declared length (411 without one or with chunked encoding, 413 over ``excerpt_max_bytes``), the parameters
         (400), the client's excerpt budget (429) and that no other clip is in work (503). Then the body is read
         against a deadline (408), the song it is said to be from is looked up, and ``AnySong.excerpt`` decodes it
-        (415 for what is not accepted audio, 422 for a clip that cannot be used) and ranks. The access log gets the
-        path and the status, never the query string; nothing of the clip is written anywhere."""
+        (415 for what is not accepted audio, 422 for a clip that cannot be used) and ranks. A refusal that leaves a
+        body over ``POST_SKIM_BYTES``, or a chunked one, unread ends the connection with its answer (``_linger``).
+        The access log gets the path and the status, never the query string; nothing of the clip is written
+        anywhere."""
         url = urlsplit(self.path)
         svc = self.server.service
         self._hide_query(url.path)
         length = self.headers.get("Content-Length", "")
         unread = int(length) if length.isdigit() else 0
+        chunked = bool(self.headers.get("Transfer-Encoding"))  # a body of unknown length, never read
         if url.path != "/api/anysong/excerpt" or not svc.excerpts:
             # Nothing else takes a body, and without --excerpts nothing does: the body is not read
             # (``POST_SKIM_BYTES``).
-            if unread <= POST_SKIM_BYTES:
+            close = chunked or unread > POST_SKIM_BYTES
+            if not close:
                 self._discard(unread)
-            return self._send(404, {"ok": False, "error": "not found"}, close=unread > POST_SKIM_BYTES)
+            self._send(404, {"ok": False, "error": "not found"}, close=close)
+            if close:
+                self._linger()
+            return
         try:
             try:
                 params = parse_qs(url.query, max_num_fields=9)
@@ -2605,14 +2617,19 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as exc:
             with svc._lock:
                 svc.excerpt_refused[exc.status] = svc.excerpt_refused.get(exc.status, 0) + 1
-            close = unread > POST_SKIM_BYTES or exc.status == 408
+            close = chunked or unread > POST_SKIM_BYTES or exc.status == 408
             if unread and not close:
                 self._discard(unread)
             retry = {429: self.server.excerpt_retry, 503: EXCERPT_RETRY_SECONDS}.get(exc.status)
             self._send(exc.status, {"ok": False, "error": exc.message}, close=close, retry_after=retry)
+            if close:
+                self._linger()
         except Exception:
             traceback.print_exc()
-            self._send(500, {"ok": False, "error": "internal error"}, close=bool(unread))
+            close = chunked or bool(unread)
+            self._send(500, {"ok": False, "error": "internal error"}, close=close)
+            if close:
+                self._linger()
 
     def _read_body(self, length: int) -> bytes:
         """The request body, read against a deadline of ``EXCERPT_READ_SECONDS`` for all of it: an upload that
@@ -2650,6 +2667,21 @@ class Handler(BaseHTTPRequestHandler):
                 unread -= len(chunk)
         except OSError:
             self.close_connection = True
+
+    def _linger(self) -> None:
+        """After an answer that ends the connection with (part of) the request body still on it: half-close it, so
+        the client sees the answer end, then read and drop what still arrives until the client closes or
+        ``LINGER_SECONDS`` pass. Closed at once, the system would answer the unread data with a reset, which can
+        reach a proxy that is still sending the body before it has read the answer (``POST_SKIM_BYTES``)."""
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + LINGER_SECONDS
+            while (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                if not self.connection.recv(65536):
+                    break
+        except OSError:  # the time is up (a timeout is one), or the client is gone
+            pass
 
     def do_GET(self):
         url = urlsplit(self.path)
