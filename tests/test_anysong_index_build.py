@@ -441,6 +441,41 @@ def test_resident_projections_give_the_same_search(tmp_path, monkeypatch, reside
     gc.collect()
 
 
+def test_exact_rows_come_from_a_resident_table_of_the_same_file(tmp_path, monkeypatch, resident):
+    ch = channel("center", "maxsim")
+    ids, win = write_shards(tmp_path / "emb" / "fake", n=120, d=16, dup=False, rank=6)
+    index_build.build_channel(ch, tmp_path / "emb", tmp_path / "ix", 8, None, "cpu")
+    streamed = serve.TwoStageIndex.load(tmp_path / "ix", ch, candidates=25)
+    held = serve.TwoStageIndex.load(tmp_path / "ix", ch, candidates=25)
+    streaming = serve.HostTable(tmp_path / "ix" / "full.npy", "cpu")  # made before the mode is on: it streams
+    resident()
+    other = serve.HostTable(tmp_path / "ix" / "proj.npy", "cpu")  # resident, but another file
+    table = serve.HostTable(tmp_path / "ix" / "full.npy", "cpu")  # the consensus windows' table, in the engine
+    assert table.resident and other.resident and not streaming.resident
+    assert not held.full.hold(streaming) and not held.full.hold(other) and held.full.held is None
+    assert held.full.hold(table) and not held.full.held.flags.writeable
+
+    def no_reads(*_):  # the rows come from the table: the file is not read again
+        raise AssertionError("read from the file")
+
+    monkeypatch.setattr(held.full, "_read", no_reads)
+    monkeypatch.setattr(held.full, "mm", None)
+    q = streamed.stored_query(int(ids[7]))
+    assert torch.equal(held.stored_query(int(ids[7])), q)
+    rows = np.array([0, 3, 64, 119])
+    assert torch.equal(held.score_rows(q, rows), streamed.score_rows(q, rows))
+    allow = torch.zeros(len(ids), dtype=torch.bool)
+    allow[::3] = True
+    for a, b in zip(held.search(q, allow=allow, base=True), streamed.search(q, allow=allow, base=True)):
+        assert torch.equal(a, b)
+    assert held.top(held.scores(q), 20, [int(ids[7])]) == streamed.top(streamed.scores(q), 20, [int(ids[7])])
+    monkeypatch.undo()
+    for t in (table, other):
+        t.close()
+    del held, streamed, streaming, other, table
+    gc.collect()
+
+
 def test_available_memory_is_the_least_of_the_system_and_the_cgroup(tmp_path):
     (tmp_path / "meminfo").write_text("MemTotal:       9000 kB\nMemAvailable:    4000 kB\n")
     (tmp_path / "cgroup").write_text("0::/system.slice/api.service\n")

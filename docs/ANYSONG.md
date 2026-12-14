@@ -941,7 +941,9 @@ card read them directly), up to that many GB in all, and keeps at least `--resid
 memory available after each table. A table that does not fit or fails to load streams as before; `/healthz` lists
 both under `resident_host_tables`. The blocks, and so every list, are the same. The unit holds the four tables
 (8.5 GB) with `--resident-host-tables 9`, `MemoryMax=24G`, in a 26 GB container; without the flag (or with 0) the
-service streams as before.
+service streams as before. The streamed consensus windows are the sonic index's `full.npy`, so when they are resident
+the sonic channel's exact re-scoring takes its candidate rows from them as well, instead of reading them from the file
+(the same rows; the log says `sonic exact re-scoring: rows from the resident sonic/full.npy`).
 
 One directory holds everything of an index, with fixed names (the unit's flags point into `index/current`):
 `melody/`, `samples/`, `sonic/` (index_build / index_whiten output), `heads/h2.*` and `heads/h4.*`,
