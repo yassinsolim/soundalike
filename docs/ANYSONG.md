@@ -201,10 +201,11 @@ browser ── Cloudflare ── tunnel ── web host Caddy :8080 ─┬─ /a
   `/similar` results are free, and a name lookup the catalog cannot answer spends one `/search` request, plus one
   for each further Deezer request when the name is not found as given (when that budget is spent, a song with
   another catalog release uses it instead of failing). A `POST` gets a 404 unless `--excerpts` is on; its body is
-  not read (up to 2 MiB is skimmed so the client sees the answer; after more the connection closes). Clients are
-  keyed by `--client-ip-header` (`CF-Connecting-IP`) with IPv6 grouped per /64; only enable that flag while the
-  port is reachable solely through the proxy chain. Excess concurrent live work returns 503 (`--max-pending`),
-  which the page retries with backoff.
+  not read (up to 2 MiB is skimmed so the client sees the answer; after more, or a chunked body, the answer ends the
+  connection, which is half-closed and drained for up to a second so that a proxy still sending the body reads the
+  answer rather than a reset). Clients are keyed by `--client-ip-header` (`CF-Connecting-IP`) with IPv6 grouped per
+  /64; only enable that flag while the port is reachable solely through the proxy chain. Excess concurrent live work
+  returns 503 (`--max-pending`), which the page retries with backoff.
 
 Errors are `{ok:false, error}` with 400 (bad parameters), 404 (unknown track or song / no preview), 422
 (undecodable preview), 429 (rate limit), 502 (Deezer), 503 (busy) or 504 (timed out waiting for an identical
@@ -522,7 +523,11 @@ The answer has the shape of `similar` with `query.source` `excerpt`, `query.seco
   `Content-Length` and no chunked encoding (411), at most `--excerpt-max-mb` (413; 6 MB in production), the
   parameters (400), the client's own excerpt budget (429 with `Retry-After`; `--excerpt-per-min`, 6 a minute and a
   burst of 2 in production), and that no other clip is being read or ranked (503 with `Retry-After: 2`: one clip at
-  a time, never queued). The body is then read against a 20 s deadline (408, connection closed).
+  a time, never queued). The body is then read against a 20 s deadline (408, connection closed). A refusal that
+  leaves a body over 2 MiB unread (or a chunked one) ends the connection: the answer is sent, the connection
+  half-closed, and what still arrives is read and dropped for up to a second before it closes; closed at once, the
+  system resets a connection with unread data, and Caddy, still sending the body, then answered 502 or nothing
+  about half the time (agent-hub #440).
 - **What decodes.** The container is told by its first bytes, not by `Content-Type`. Production takes WAV only
   (`--excerpt-formats`, default `wav`): `audio.decode_wav` reads PCM of 8 to 32 bits and IEEE float with numpy, in
   this process, with no decoder library and no other program, never trusting a chunk size beyond the bytes that
