@@ -2741,7 +2741,7 @@ def main(argv: list[str] | None = None) -> None:
     import torch
 
     from .deezer import Deezer
-    from .serve import CHANNELS, RESIDENT_RESERVE, Engine, load_meta, resident_host_tables
+    from .serve import CHANNELS, RESIDENT_RESERVE, Engine, RowFile, load_meta, resident_host_tables
 
     p = argparse.ArgumentParser(prog="anysong-api")
     p.add_argument("--index", required=True, help="index_build output or a shard directory (see serve)")
@@ -3030,6 +3030,10 @@ def main(argv: list[str] | None = None) -> None:
             scene=scene,
             sound_weight=SOUND_WEIGHT if args.consensus_sound_weight is None else args.consensus_sound_weight,
             sound_cap=SOUND_CAP if args.consensus_sound_cap is None else args.consensus_sound_cap)
+        # The sonic index's exact re-scoring reads rows of this same file: from the resident table, not the disk.
+        sonic_rows = getattr(engine.indexes["sonic"], "full", None)
+        if consensus.streamed and isinstance(sonic_rows, RowFile) and sonic_rows.hold(consensus.windows):
+            print("sonic exact re-scoring: rows from the resident sonic/full.npy", flush=True)
         engine.load_secs["consensus"] = round(time.perf_counter() - t_consensus, 2)
     service = AnySong(engine, Deezer(scratch), meta, args.cache_size, args.max_pending,
                       languages=languages, scene=scene, tempo=tempo, tracker=tracker,

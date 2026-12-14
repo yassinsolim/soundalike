@@ -490,6 +490,7 @@ class RowFile:
 
     Where ``os.preadv`` exists, rows are read by a thread pool: page faults on a memory map are served
     one at a time, and ZFS caches mmap pages twice. Elsewhere this falls back to a read-only memory map.
+    After ``hold``, the rows come from a resident ``HostTable`` of the same file instead.
     """
 
     def __init__(self, path: Path | str, threads: int = 8):
@@ -500,9 +501,21 @@ class RowFile:
         self.fd = os.open(path, os.O_RDONLY) if hasattr(os, "preadv") and threads > 1 else None
         if self.fd is not None:
             self.pool = ThreadPoolExecutor(threads, thread_name_prefix="rowfile")
+        self.held: np.ndarray | None = None  # the same file, whole in this process's memory (``hold``)
 
     def __len__(self) -> int:
         return self.shape[0]
+
+    def hold(self, table: HostTable) -> bool:
+        """Take the rows from ``table`` from now on, when it holds this same file resident (the sonic index's
+        ``full.npy`` is also the consensus body's streamed windows): the same numbers, from memory instead of the
+        file. Returns whether it does."""
+        name = getattr(self.mm, "filename", None)
+        if not table.resident or name is None or Path(name).resolve() != table.path.resolve():
+            return False
+        self.held = table._resident.view()
+        self.held.flags.writeable = False
+        return True
 
     def _read(self, rows: np.ndarray, flat: np.ndarray, part: np.ndarray) -> None:
         for i in part.tolist():
@@ -515,6 +528,8 @@ class RowFile:
 
     def __getitem__(self, rows: np.ndarray) -> np.ndarray:
         rows = np.asarray(rows, dtype=np.int64)
+        if self.held is not None:
+            return self.held[rows]
         if self.fd is None or len(rows) < 2:
             return np.array(self.mm[rows])
         out = np.empty((len(rows), *self.shape[1:]), self.dtype)
