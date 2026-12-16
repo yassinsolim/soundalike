@@ -59,8 +59,10 @@ import kotlin.math.abs
 
 /**
  * "Match a part": the matches normally follow the song's whole 30-second preview; this picks
- * 10 to 20 seconds of it. Shown only when the answer on screen says the server can do that.
- * Closed it is one button, or the part being matched with a way back to the whole preview.
+ * 10 to 30 seconds of the whole song, cut by the part service. When the service can't cut this
+ * song (or is down) it picks 10 to 20 seconds of the preview instead. Shown only when the answer
+ * on screen says the server can match parts. Closed it is one button, or the part being matched
+ * with a way back to the whole preview.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -85,7 +87,8 @@ fun PartControl(
     // while it is away (during a reload), and would hand the old song's picker to the new one.
     val owner = "${seed.title}|${seed.artist}|${matched?.wire}|${matchedSong?.wire}"
     var open by rememberSaveable(key = "part-open:$owner") { mutableStateOf(false) }
-    var song by rememberSaveable(key = "part-song:$owner") { mutableStateOf(matchedSong != null) }
+    // The picker opens on the whole song; the preview only when the service can't cut this song.
+    var song by rememberSaveable(key = "part-song:$owner") { mutableStateOf(seed.deezerId != null) }
     // 0 until the part service has told the song's length.
     var total by rememberSaveable(key = "part-total:$owner") { mutableIntStateOf(0) }
     var unavailable by rememberSaveable(key = "part-unavailable:$owner") { mutableStateOf(false) }
@@ -118,19 +121,6 @@ fun PartControl(
         if (partBusy) player.stop() // what plays must be what is shown
         start = part.start
         end = part.end
-    }
-
-    fun choose(wholeSongChoice: Boolean) {
-        if (song == wholeSongChoice) return
-        if (partBusy) player.stop()
-        song = wholeSongChoice
-        val fitted = when {
-            !wholeSongChoice -> Parts.fit((matched ?: Parts.DEFAULT).start.toDouble(), (matched ?: Parts.DEFAULT).end.toDouble(), limits)
-            total > 0 -> Parts.fit((total - 15) / 3.0, (total - 15) / 3.0 + 15, Parts.songLimits(total))
-            else -> draft // set once the length is known
-        }
-        start = fitted.start
-        end = fitted.end
     }
 
     if (!open) {
@@ -169,18 +159,12 @@ fun PartControl(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (seed.deezerId != null && !unavailable) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = !song, onClick = { choose(false) }, label = { Text("The preview") })
-                FilterChip(selected = song, onClick = { choose(true) }, label = { Text("Any part of the whole song") })
-            }
-        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Beta()
             Text(
                 when {
-                    unavailable -> "Parts of the whole song aren't available right now. Pick the part of the 30-second preview you care about."
                     song -> "Pick the part of the whole song. Soundalike finds a recording, checks it is the preview's, and matches that part; nothing is stored."
+                    unavailable -> "Parts of the whole song aren't available right now. Pick the part of the 30-second preview you care about."
                     else -> "Soundalike hears a 30-second preview. Pick the part of it you care about."
                 },
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
