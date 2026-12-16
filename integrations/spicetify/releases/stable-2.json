@@ -2,13 +2,13 @@
   "payload": {
     "schema": 1,
     "channel": "stable",
-    "sequence": 23,
+    "sequence": 24,
     "runtime": {
-      "version": "2.17.0",
-      "url": "https://raw.githubusercontent.com/yassinsolim/soundalike/1975780cc03734f209fd9e6c6a4738cf907b484a/integrations/spicetify/soundalike.js",
-      "sha256": "35a9840e9fd4f0433c1e76dc3ec144e1e5ebdb9134fa337be086880a82a41b29",
-      "sri": "sha256-NamEDp/U8EM8HnbcPsFE4eXr25E0+jN74IaICoKkGyk="
+      "version": "2.18.0",
+      "url": "https://raw.githubusercontent.com/yassinsolim/soundalike/6267e9995e883d00ed79735aa03a4d045b4abf39/integrations/spicetify/soundalike.js",
+      "sha256": "0390bdb7ddf790d53c129cd00641db7b329d9986dfc1c16c74eb100cb0c87648",
+      "sri": "sha256-A5C9t933kNU8EpzQBkHbezKdmYbfwcFsdOsQDLDIdkg="
     }
   },
-  "signature": "1Mse1+OILdOscITpksQ8XEpdKqz4WN+5RVPQo6ZA8AYPbIERMCn777PP5QuGj5H5j4EsnqJ2X8ZjqQgUBw7tAQ=="
+  "signature": "n03Xc3LlnpXRWYNDUwQk9aR/954Ov/VI0MyVqH+f+2fveC10L2ssPf/rNa0DOljGgPGhXqBgY1nsYt+Rv5nEBg=="
 }
