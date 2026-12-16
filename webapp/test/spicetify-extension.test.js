@@ -405,12 +405,6 @@ function loadExtension(fetchImpl, options = {}) {
           }));
           return partLengths;
         }
-        if (selector === ".sa-part-mode") {
-          // One set per drawn page, like the lengths: the page binds handlers to them when it is drawn.
-          return (this.partModes ||= [...this.innerHTML.matchAll(
-            /<button class="sa-part-mode" type="button" data-mode="(\w+)"/g,
-          )].map(([, mode]) => ({ onclick: null, dataset: { mode } })));
-        }
         if (selector === ".sa-dx-play") {
           const buttons = [...this.innerHTML.matchAll(
             /<button class="sa-dx-play" type="button" data-uri="([^"]*)" data-title="([^"]*)"/g,
@@ -4001,7 +3995,8 @@ async function openPartsPage(options = {}) {
   return app;
 }
 
-const partParams = (app) => app.bestRequests.map((url) => new URL(url).searchParams.get("part"));
+const partParams = (app) => app.bestRequests.map((url) => new URL(url))
+  .filter((url) => url.pathname !== "/api/anysong/part").map((url) => url.searchParams.get("part"));
 
 test("Match a part stays hidden with a server that cannot match parts", async () => {
   const app = await openPartsPage({ fetch: { parts: null } });
@@ -4074,7 +4069,7 @@ test("Match a part opens a picker in the header, and Apply reloads the hosted li
   assert.deepEqual(partParams(app), [null]);
 
   app.partControls.apply.onclick();
-  await waitFor(() => app.bestRequests.length === 2 &&
+  await waitFor(() => partParams(app).length === 2 &&
     app.rows[0].dataset.uri === "spotify:track:best1");
   assert.deepEqual(partParams(app), [null, "20-30"]);
   html = app.currentPage.innerHTML;
@@ -4086,7 +4081,7 @@ test("Match a part opens a picker in the header, and Apply reloads the hosted li
   // Listeners also play and Melody match read the same answer, so they follow.
   app.tab("listeners").onclick();
   assert.match(app.currentPage.innerHTML, /class="sa-part-chip"/);
-  assert.equal(app.bestRequests.length, 2);
+  assert.equal(partParams(app).length, 2);
   // Each part's list is saved apart from the whole preview's.
   await waitFor(() => Boolean(
     JSON.parse(storage.get("soundalike:spicetify-cache:v9") || "{}")
@@ -4099,7 +4094,7 @@ test("Match a part opens a picker in the header, and Apply reloads the hosted li
   app.partControls.clear.onclick();
   await waitFor(() => !app.currentPage.innerHTML.includes('class="sa-part-chip"') &&
     app.currentPage.innerHTML.includes('class="sa-part-open"'));
-  assert.equal(app.bestRequests.length, 2);
+  assert.equal(partParams(app).length, 2);
   assert.equal(app.activeElement, app.partControls.open);
 });
 
@@ -4126,13 +4121,10 @@ const partServiceCalls = (app) =>
 test("Match a part can pick any part of the whole song, and Apply asks the part service for that span", async () => {
   const app = await openPartsPage({ bestFetch: songPartFetch() });
   app.partControls.open.onclick();
-  let html = app.currentPage.innerHTML;
-  assert.match(html, /data-mode="preview" aria-pressed="true">The 30-second preview<\/button>/);
-  assert.match(html, /data-mode="song" aria-pressed="false">Any part of the whole song/);
-  assert.deepEqual(partServiceCalls(app), []);
-
-  app.currentPage.querySelectorAll(".sa-part-mode")[1].onclick();
+  // The picker opens on the whole song as soon as the part service has said how long it is.
   await waitFor(() => /aria-label="Match a part of the song"/.test(app.currentPage.innerHTML));
+  let html = app.currentPage.innerHTML;
+  assert.doesNotMatch(html, /sa-part-mode|The 30-second preview|Any part of the whole song/);
   const info = partServiceCalls(app);
   assert.deepEqual(info.map((url) => Object.fromEntries(url.searchParams)),
     [{ id: String(mainMatchesBody().query.id), info: "1" }]);
@@ -4160,7 +4152,6 @@ test("Match a part can pick any part of the whole song, and Apply asks the part 
 test("a part cut from a recording the service could not check says so on the chip", async () => {
   const app = await openPartsPage({ bestFetch: songPartFetch({ unverified: true }) });
   app.partControls.open.onclick();
-  app.currentPage.querySelectorAll(".sa-part-mode")[1].onclick();
   await waitFor(() => /aria-label="Match a part of the song"/.test(app.currentPage.innerHTML));
   app.partControls.apply.onclick();
   await waitFor(() => /sa-part-unverified/.test(app.currentPage.innerHTML));
@@ -4171,16 +4162,14 @@ test("a part cut from a recording the service could not check says so on the chi
 test("a song the part service cannot cut says so and leaves the preview picker alone", async () => {
   const app = await openPartsPage({ bestFetch: songPartFetch({ info: null }) });
   app.partControls.open.onclick();
-  app.currentPage.querySelectorAll(".sa-part-mode")[1].onclick();
-  await waitFor(() => /Parts of the whole song aren&#39;t available right now\.|Parts of the whole song aren't available right now\./.test(app.currentPage.innerHTML));
+  await waitFor(() => partServiceCalls(app).length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
   const html = app.currentPage.innerHTML;
   assert.match(html, /aria-label="Match a part of the preview"/);
-  assert.doesNotMatch(html, /class="sa-part-mode"/);
   assert.equal(partServiceCalls(app).length, 1);
 
   const refused = await openPartsPage({ bestFetch: songPartFetch({ refuse: 404 }) });
   refused.partControls.open.onclick();
-  refused.currentPage.querySelectorAll(".sa-part-mode")[1].onclick();
   await waitFor(() => /aria-label="Match a part of the song"/.test(refused.currentPage.innerHTML));
   refused.partControls.apply.onclick();
   await waitFor(() => /We couldn(&#39;|')t find a recording of this song to cut that part from\./.test(refused.currentPage.innerHTML));
@@ -4203,7 +4192,7 @@ test("a server that refuses the part answers for the whole preview and no chip s
   const app = await openPartsPage({ storage, fetch: { refuse: true } });
   app.partControls.open.onclick();
   app.partControls.apply.onclick();
-  await waitFor(() => app.bestRequests.length === 3 &&
+  await waitFor(() => partParams(app).length === 3 &&
     app.currentPage.innerHTML.includes('class="sa-part-open"') &&
     !app.currentPage.innerHTML.includes('class="sa-part-chip"'));
   assert.deepEqual(partParams(app), [null, "10-20", null]);

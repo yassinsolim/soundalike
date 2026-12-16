@@ -19,7 +19,7 @@
 // README for Marketplace or manual setup.
 
 (function soundalike() {
-  const RUNTIME_SEMANTIC_VERSION = "2.17.0";
+  const RUNTIME_SEMANTIC_VERSION = "2.18.0";
   const LOCAL_SERVER = "http://127.0.0.1:8787";
   const PRIMARY_HOSTED_SERVER = "https://soundalike-api.yassin.app";
   const FALLBACK_HOSTED_SERVER = "https://soundalike.yassin.app";
@@ -1707,12 +1707,7 @@
     else for (let at = 0; at <= limits.total; at += 10) ticks.push(at);
     const label = `${draftLabel(state, draft)} · ${draft.end - draft.start} s`;
     const unchanged = sameSpan(song ? state.song : state.part, [draft.start, draft.end]);
-    const modes = state.songInfo === false || !state.deezerId ? "" :
-      `<div class="sa-part-modes" role="group" aria-label="Where to pick the part from">` +
-      `<button class="sa-part-mode" type="button" data-mode="preview" aria-pressed="${!song}">The 30-second preview</button>` +
-      `<button class="sa-part-mode" type="button" data-mode="song" aria-pressed="${song}">Any part of the whole song <span class="sa-beta">beta</span></button></div>`;
     return `<section class="sa-part" id="sa-part" aria-label="Match a part of ${song ? "the song" : "the preview"}">
-        ${modes}
         <p class="sa-part-intro"><span class="sa-beta">New · beta</span> ${esc(song ? PART_SONG_INTRO : PART_INTRO)}</p>
         <div class="sa-part-track">
           <div class="sa-part-span" role="slider" tabindex="0" aria-label="Part of the ${song ? "song" : "preview"} to match" aria-valuemin="0" aria-valuemax="${limits.total - limits.min}" aria-valuenow="${draft.start}" aria-valuetext="${esc(label)}" style="left:${(100 * draft.start) / limits.total}%;width:${(100 * (draft.end - draft.start)) / limits.total}%"><i class="sa-part-edge" data-edge="start"></i><i class="sa-part-edge" data-edge="end"></i></div>
@@ -1740,13 +1735,15 @@
     state.partNote = "";
     if (state.partDraft) {
       state.partDraft = null;
-    } else if (state.song && state.songInfo) {
+    } else if (state.songInfo) {
       const whole = { total: state.songInfo.duration, min: 10, max: 30 };
-      const [start, end] = fitSpan(state.song[0], state.song[1], whole);
+      const from = state.song ? state.song[0] : (whole.total - 15) / 3;
+      const [start, end] = fitSpan(from, state.song ? state.song[1] : from + 15, whole);
       state.partDraft = { start, end, song: true, total: whole.total };
     } else {
       const [start, end] = fitSpan(...(state.part || PART_DEFAULT), limits);
       state.partDraft = { start, end };
+      if (state.deezerId && state.songInfo === undefined) openSongPicker(state);
     }
     refreshResultsPage();
     activePage?.view?.querySelector?.(state.partDraft ? ".sa-part-span" : ".sa-part-open")?.focus?.();
@@ -1768,30 +1765,20 @@
     }
   }
 
-  // Switches the open picker between the preview and the whole song.
-  async function setPartMode(song) {
-    const state = resultsState;
-    if (!state?.partDraft || Boolean(state.partDraft.song) === song) return;
-    stopPartPlay(true);
-    state.partNote = "";
-    if (!song) {
-      const [start, end] = fitSpan(...(state.part || PART_DEFAULT), partLimits(state));
-      state.partDraft = { start, end };
-      refreshResultsPage();
-      return;
-    }
-    const info = state.songInfo || (await requestSongInfo(state));
-    if (state !== resultsState || !state.partDraft) return;
+  // The picker opens on the whole song. The part service tells the song's length; when it can't cut
+  // this song (or is down) the picker stays on the 30-second preview, which needs no service.
+  async function openSongPicker(state) {
+    const info = await requestSongInfo(state);
+    if (state !== resultsState || !state.partDraft || state.partDraft.song) return;
     if (!info) {
       state.songInfo = false;
-      state.partNote = "Parts of the whole song aren't available right now.";
-      refreshResultsPage();
       return;
     }
     state.songInfo = info;
     const whole = { total: info.duration, min: 10, max: 30 };
     const from = (info.duration - 15) / 3;
     const [start, end] = fitSpan(from, from + 15, whole);
+    stopPartPlay(true);
     state.partDraft = { start, end, song: true, total: info.duration };
     refreshResultsPage();
     activePage?.view?.querySelector?.(".sa-part-span")?.focus?.();
@@ -2037,9 +2024,6 @@
     Array.from(page.querySelectorAll(".sa-part-length") || []).forEach((button) => {
       button.onclick = () =>
         movePartDraft(state.partDraft.start, state.partDraft.start + Number(button.dataset.length));
-    });
-    Array.from(page.querySelectorAll(".sa-part-mode") || []).forEach((button) => {
-      button.onclick = () => setPartMode(button.dataset?.mode === "song");
     });
     const play = page.querySelector(".sa-part-play");
     if (play) play.onclick = playPart;
