@@ -123,10 +123,11 @@ class Engine:
 def service(tmp_path, engine=None, **kw):
     made = []
 
-    def fake_make(track_id, start, end, cache, navidrome, finder=None):
+    def fake_make(track_id, start, end, cache, navidrome, finder=None, **kw):
         made.append((track_id, start, end))
+        svc.make_kw = kw
         if finder:
-            finder("Band Song", None, cache, 200.0, navidrome)
+            finder("Band Song", None if kw.get("preview_fetcher", True) is None else "preview", cache, 200.0, navidrome)
         return b"RIFFwav", {"source": "youtube", "id": "abc", "seconds": end - start}
 
     svc = server.Service("http://engine:1", tmp_path, None, make=fake_make, opener=engine or Engine(), **kw)
@@ -236,6 +237,32 @@ def test_info_asks_deezer_once_for_a_song_within_ten_minutes(tmp_path):
     for _ in range(5):
         svc.part("id=5&info=1", "c")
     assert asked == [5]
+
+
+def test_asking_for_a_songs_length_starts_finding_its_recording_so_the_first_part_skips_the_search(
+        tmp_path, monkeypatch):
+    audio = tmp_path / "rec.audio"
+    audio.write_bytes(b"x")
+    searches, previews, later = [], [], []
+    monkeypatch.setattr(partfetch, "resolve",
+                        lambda q, preview, *a: searches.append(q) or previews.append(preview) or (audio, {}))
+
+    def find(track, cache, navidrome, finder):
+        return finder("Band Song", "preview", cache, 200.0, navidrome)
+
+    svc, made = service(tmp_path, lookup=lambda i: _track(duration=215), find=find, background=later.append)
+    svc.part("id=5&info=1", "c")
+    svc.part("id=5&info=1", "c")
+    svc.part("id=6&info=1", "c")  # one search at a time: this one is not started
+    assert len(later) == 1 and 5 in svc.prefetching
+    later.pop()()
+    assert searches == ["Band Song"] and not svc.prefetching
+    svc.part("id=5&start=60&end=80", "c")
+    # The part is cut from the recording found, without searching or fetching the preview again.
+    assert searches == ["Band Song"] and previews == ["preview"] and made == [(5, 60.0, 80.0)]
+    assert svc.make_kw["preview_fetcher"] is None
+    svc.part("id=5&info=1", "c")
+    assert not later  # known already: nothing to find
 
 
 @needs_ffmpeg

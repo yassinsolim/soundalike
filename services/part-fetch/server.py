@@ -28,6 +28,7 @@ from partfetch import PartError
 
 PATH = "/api/anysong/part"
 SEED_MAX = 2**53
+PREFETCH_WAIT_S = 60  # how long a part waits for the search its song's info request started
 
 
 class Limiter:
@@ -81,22 +82,27 @@ def engine_params(params: dict) -> dict[str, str]:
 class Service:
     def __init__(self, engine: str, cache: Path, navidrome, per_min: float = 6, max_active: int = 2,
                  make=partfetch.make_part, opener=urllib.request.urlopen, clock=time.monotonic,
-                 lookup=partfetch.deezer_track):
+                 lookup=partfetch.deezer_track, find=partfetch.find_recording, background=None):
         self.engine, self.cache, self.navidrome = engine.rstrip("/"), Path(cache), navidrome
         self.limiter = Limiter(per_min, max(2, int(per_min // 3)), clock)
         self.info_limiter = Limiter(30, 10, clock)
         self.active = threading.BoundedSemaphore(max_active)
-        self.make, self.opener, self.clock, self.lookup = make, opener, clock, lookup
+        self.make, self.opener, self.clock, self.lookup, self.find = make, opener, clock, lookup, find
+        self.background = background or (lambda run: threading.Thread(target=run, daemon=True).start())
         self.tracks: dict[int, tuple[float, dict]] = {}
         # The recording that verified for a song, so its next part skips the searches (while its audio is cached).
         self.choices: dict[int, tuple[float, Path, dict]] = {}
+        # Songs whose recording is being searched for because a client asked for their length (one at a time).
+        self.prefetching: dict[int, threading.Event] = {}
+        self.prefetch_slot = threading.BoundedSemaphore(1)
         self.lock = threading.Lock()
 
     def _finder(self, track_id: int):
+        """The search for a song's recording, and whether its recording is known already (no preview needed)."""
         with self.lock:
             kept = self.choices.get(track_id)
         if kept and self.clock() - kept[0] < partfetch.CACHE_SECONDS and kept[1].exists():
-            return lambda *args: (kept[1], kept[2])
+            return (lambda *args: (kept[1], kept[2])), True
 
         def find(*args):
             found = partfetch.resolve(*args)
@@ -106,7 +112,29 @@ class Service:
                     self.choices.pop(next(iter(self.choices)))
             return found
 
-        return find
+        return find, False
+
+    def _prefetch(self, track_id: int, track: dict) -> None:
+        """Start finding the recording of a song whose timeline a client is about to show, so the first part it
+        asks for is cut from audio already here instead of waiting for the searches and the download."""
+        finder, known = self._finder(track_id)
+        with self.lock:
+            if known or track_id in self.prefetching or not self.prefetch_slot.acquire(blocking=False):
+                return
+            done = self.prefetching[track_id] = threading.Event()
+
+        def run():
+            try:
+                self.find(track, self.cache, self.navidrome, finder=finder)
+            except Exception:  # noqa: BLE001 - the part request searches again and reports what failed
+                pass
+            finally:
+                with self.lock:
+                    self.prefetching.pop(track_id, None)
+                self.prefetch_slot.release()
+                done.set()
+
+        self.background(run)
 
     def _track(self, track_id: int) -> dict:
         """Deezer's record of a track, kept ten minutes so a busy page doesn't spend the engine's Deezer budget."""
@@ -135,6 +163,7 @@ class Service:
             duration = track.get("duration")
             if not isinstance(duration, int) or duration <= 0 or not track.get("title"):
                 raise PartError(404, "the song's length is unknown")
+            self._prefetch(track_id, track)
             return 200, {"ok": True, "duration": duration, "min_s": partfetch.MIN_PART_SECONDS,
                          "max_s": partfetch.MAX_PART_SECONDS}
         start, end = _number(params, "start", 0, partfetch.MAX_TRACK_SECONDS), \
@@ -142,11 +171,16 @@ class Service:
         options = engine_params(params)
         if not self.limiter.allow(client):
             raise PartError(429, "too many requests")
+        with self.lock:
+            pending = self.prefetching.get(track_id)
+        if pending:
+            pending.wait(PREFETCH_WAIT_S)
         if not self.active.acquire(blocking=False):
             raise PartError(503, "busy, retry shortly")
         try:
-            wav, meta = self.make(track_id, start, end, self.cache, self.navidrome,
-                                  finder=self._finder(track_id))
+            finder, known = self._finder(track_id)
+            wav, meta = self.make(track_id, start, end, self.cache, self.navidrome, lookup=self._track, finder=finder,
+                                  **({"preview_fetcher": None} if known else {}))
             started = self.clock()
             answer = self._engine(wav, {"id": str(track_id)} | options, forwarded_for)
         finally:
