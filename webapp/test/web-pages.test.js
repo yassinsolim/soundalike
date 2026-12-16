@@ -1810,11 +1810,11 @@ test("any part of the song: a file is cut in the browser and only the picked spa
   await waitFor(() => shown(page));
   assert.equal(page.kept.get(CLIP_ADVERT_KEY), JSON.stringify(EXCERPT_ADVERT));
   page.document.querySelector("#part-open").click();
-  // The preview stays the first source; a tab's sound needs Chromium on a computer.
+  // The whole song is the first source and opens; the preview is only its fallback. A tab's sound needs Chromium
+  // on a computer.
   assert.deepEqual(sourceButtons(page).map((button) => button.textContent),
-    ["The 30-second preview", "A file of the song", "Any part of the whole song"]);
-  assert.deepEqual(sourceButtons(page).map((button) => button.getAttribute("aria-pressed")), ["true", "false", "false"]);
-  assert.equal(page.text("#part-panel .part-intro"), `New · beta ${PART_INTRO}`);
+    ["Any part of the whole song", "A file of the song"]);
+  assert.deepEqual(sourceButtons(page).map((button) => button.getAttribute("aria-pressed")), ["true", "false"]);
 
   sourceButtons(page)[1].click();
   assert.equal(sourceButtons(page)[1].getAttribute("aria-pressed"), "true");
@@ -1989,8 +1989,7 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   await waitFor(() => shown(page));
   page.document.querySelector("#part-open").click();
   assert.deepEqual(sourceButtons(page).map((button) => button.textContent),
-    ["The 30-second preview", "Any part, from YouTube or another tab experimental", "A file of the song",
-      "Any part of the whole song"]);
+    ["Any part of the whole song", "Any part, from YouTube or another tab experimental", "A file of the song"]);
   sourceButtons(page)[1].click();
   assert.match(page.text("#part-panel .part-intro"), /^Experimental Soundalike holds only a 30-second preview of each song\./);
   assert.deepEqual(page.texts("#part-panel .clip-steps li").map((step) => step.slice(0, 28)),
@@ -2072,8 +2071,9 @@ test("any part of the whole song: the server cuts it, and the page sends only th
   const { page, posts } = loadClips({ audio, part });
   await waitFor(() => shown(page));
   page.document.querySelector("#part-open").click();
-  assert.equal(sourceButtons(page).at(-1).textContent, "Any part of the whole song");
-  sourceButtons(page).at(-1).click();
+  // The panel opens on the whole song.
+  assert.equal(sourceButtons(page)[0].textContent, "Any part of the whole song");
+  assert.equal(sourceButtons(page)[0].getAttribute("aria-pressed"), "true");
   await waitFor(() => page.document.querySelector("#part-span"));
   assert.deepEqual(requests, [{ id: String(AMANGA_ID), info: "1" }]);
   // The timeline is the whole song's length, as the server gives it; there is nothing to play here.
@@ -2109,7 +2109,6 @@ test("a part cut from a recording the server could not check says so on the chip
   const { page } = loadClips({ audio: fakeWebAudio(), part });
   await waitFor(() => shown(page));
   page.document.querySelector("#part-open").click();
-  sourceButtons(page).at(-1).click();
   await waitFor(() => page.document.querySelector("#part-span"));
   page.document.querySelector("#part-apply").click();
   await waitFor(() => /unverified recording/.test(page.text("#part-chip")));
@@ -2118,7 +2117,7 @@ test("a part cut from a recording the server could not check says so on the chip
   assert.deepEqual(page.errors, []);
 });
 
-test("a song the server cannot cut says so, keeps the clip entry, and a missing service is no error", async () => {
+test("a song the server cannot cut says so, keeps the clip entry, and without the service the picker is the preview's", async () => {
   const refuse = (params) =>
     params.get("info")
       ? json(200, { ok: true, duration: 215, min_s: 10, max_s: 30 })
@@ -2126,7 +2125,6 @@ test("a song the server cannot cut says so, keeps the clip entry, and a missing 
   const { page } = loadClips({ part: refuse });
   await waitFor(() => shown(page));
   page.document.querySelector("#part-open").click();
-  sourceButtons(page).at(-1).click();
   await waitFor(() => page.document.querySelector("#part-span"));
   page.document.querySelector("#part-apply").click();
   await waitFor(() => /couldn't find a recording of this song/.test(page.text("#matches") || page.text("#out") || ""));
@@ -2136,9 +2134,11 @@ test("a song the server cannot cut says so, keeps the clip entry, and a missing 
   const missing = loadClips();
   await waitFor(() => shown(missing.page));
   missing.page.document.querySelector("#part-open").click();
-  sourceButtons(missing.page).at(-1).click();
-  await waitFor(() => /can't cut parts from this song's recording/.test(missing.page.text("#clip-status")));
-  assert.equal(missing.page.document.querySelector("#part-span"), null);
+  // No part service: the picker opens on the 30-second preview instead, which needs none.
+  await waitFor(() => /can't cut parts from this song's recording/.test(missing.page.text("#part-panel .part-intro")));
+  assert.equal(missing.page.text("#part-panel .part-intro"),
+    "New · beta We can't cut parts from this song's recording right now. Pick the part of the 30-second preview you care about.");
+  assert.ok(missing.page.document.querySelector("#part-span") && missing.page.document.querySelector("#part-play"));
 });
 
 test("without the MP3 encoder no clip is sent, and the page says so", async () => {

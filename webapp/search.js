@@ -71,6 +71,8 @@
   const usualPreviewOffset = 48;
   const partIntro =
     "Soundalike hears a 30-second preview. Pick the part of it you care about.";
+  const partSongMissingIntro =
+    "We can't cut parts from this song's recording right now. Pick the part of the 30-second preview you care about.";
   const partTabsNote =
     "All three tabs follow the part. Listeners also play still starts from the whole song's listeners; only how close each song sounds follows the part.";
   const unverifiedNote =
@@ -1411,14 +1413,16 @@
     );
   }
 
-  // Where a part can come from: the preview, a file of the song, a tab.
+  // Where a part can come from: the whole song (cut by the server), a tab, a file of the song. The preview
+  // is a source only where the whole song is not; the whole song's panel falls back to it as well.
   function partSources(picked) {
     const clips = canDecodeAudio() ? clipLimits(picked) : null;
+    const song = Boolean(clips && picked.seed.id);
     return [
-      partLimits(picked) ? "preview" : "",
+      song ? "song" : "",
+      !song && partLimits(picked) ? "preview" : "",
       clips && canCaptureTab() ? "tab" : "",
       clips ? "file" : "",
-      clips && picked.seed.id ? "song" : "",
     ].filter(Boolean);
   }
 
@@ -1497,7 +1501,7 @@
     panel.hidden = false;
     panelPick = picked;
     document.querySelector("#part-open")?.setAttribute("aria-expanded", "true");
-    const wanted = picked.clip ? picked.clip.source : "preview";
+    const wanted = picked.clip ? picked.clip.source : "";
     showSource(picked, sources.includes(wanted) ? wanted : sources[0]);
   }
 
@@ -1597,7 +1601,8 @@
     const total = info ? Math.floor(Number(info.duration)) : 0;
     const min = Math.max(clips ? clips.min : 10, Math.ceil(Number(info && info.min_s) || 10));
     if (!info || !clips || !(total >= min)) {
-      clipSay(body, "We can't cut parts from this song's recording right now. Try a file or a tab instead.");
+      if (partLimits(picked)) previewSource(picked, body, partSongMissingIntro);
+      else clipSay(body, "We can't cut parts from this song's recording right now. Try a file or a tab instead.");
       return;
     }
     const limits = {
@@ -1625,7 +1630,7 @@
     wirePicker(picked, body);
   }
 
-  function previewSource(picked, body) {
+  function previewSource(picked, body, intro = partIntro) {
     const limits = partLimits(picked);
     const [start, end] = fitSpan(...(picked.part || partDefault), limits);
     partDraft = { picked, limits, start, end, peaks: null, source: "preview" };
@@ -1638,7 +1643,7 @@
     const ticks = [];
     for (let at = 0; at <= limits.total; at += 10) ticks.push(clock(base + at));
     body.innerHTML =
-      `<p class="part-intro"><span class="beta">New · beta</span> ${esc(partIntro)}</p>` +
+      `<p class="part-intro"><span class="beta">New · beta</span> ${esc(intro)}</p>` +
       trackHtml("Part of the preview to match", ticks) +
       `<div class="part-controls">${lengthsHtml(lengths, "Length of the part")}` +
       '<button type="button" id="part-play">▶ Play this part</button>' +

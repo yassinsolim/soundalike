@@ -559,7 +559,8 @@ preview (an older engine ignores the parameter), so the client drops the part; a
 parameter (400 or 404) is asked once more without it.
 
 - **Website** ([`webapp/search.js`](../webapp/search.js)): "Match a part" follows the seed's preview button. It
-  opens a timeline of the preview (its waveform, read from Deezer's CDN with WebAudio, or a plain bar) with a span
+  opens on the whole song where that is offered (below); otherwise, and as its fallback, on a timeline of the
+  preview (its waveform, read from Deezer's CDN with WebAudio, or a plain bar) with a span
   to drag, resize by its edges or by the length buttons, and move with the arrow keys (Shift changes the length).
   Times are song times when the place of the preview is known (`song_offset_s`, or the usual 0:48 for a song the
   search listed as 90 seconds or longer), else preview times. "Play this part" plays just the span, and Apply
@@ -576,10 +577,11 @@ parameter (400 or 404) is asked once more without it.
     asked for skips the searches and the download; a part of a song whose recording is known skips the preview
     too. Limits: 6 parts a minute per listener, 2 at once, recordings up to 20 minutes. About 5 to 9 s for a song
     not fetched yet, about 3 s once its recording is here (2026-12-16: 3.2 to 3.5 s, of which the engine 1.8 to 2.1 s).
-  - **Any part of the song (website only).** The preview is all Soundalike holds, so any other part has to come
-    from audio the listener is playing or has. When the answer on screen also has `query.parts.excerpt`
-    (`{min_s, max_s, max_bytes}`: an engine with `--excerpts`), the panel gets a row of sources after "The
-    30-second preview":
+  - **Any part of the song (website only).** When the answer on screen also has `query.parts.excerpt`
+    (`{min_s, max_s, max_bytes}`: an engine with `--excerpts`), "Match a part" opens on **Any part of the whole
+    song**; when the part service can't cut the song (`?info=1` fails) that panel becomes the 30-second
+    preview's picker with "Play this part". The preview is a source of its own only where the whole song is not
+    offered (no excerpts or no WebAudio). The row of sources also has the listener's own audio:
     - **Any part, from YouTube or another tab** (experimental; Chromium browsers on a computer). The listener
       opens the song in another tab at the part they want (a YouTube link and a time can be pasted and are opened
       as `youtube.com/watch?v=…&t=…s`; with a seed there is also a YouTube search link), presses Capture and
@@ -637,8 +639,8 @@ parameter (400 or 404) is asked once more without it.
     preview and Apply reloads the list; a chip ("Matching 0:58–1:08 of the song", then "Whole preview") leads back.
     Song times are used when the server gives the preview's place or the song is known to be 90 s or longer. The
     part stays while the player moves on to other songs and ends when another song's list is loaded.
-  - **Android app**: also has Any part of the whole song (see its README). The iPhone app has no control yet; the
-    hub request for it is agent-hub #454.
+  - **Android app**: also has Any part of the whole song (see its README); the picker opens on it and falls back
+    to the preview. The iPhone app has no control yet; the hub request for it is agent-hub #454.
 - **Which lists follow.** Best matches, Listeners also play and Melody match are read from the one answer, so all
   three follow the part; Listeners also play still starts from the whole song's listeners. The extension's Sounds
   like list (local companion or the older hosted library) always uses the whole song.
