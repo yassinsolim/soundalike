@@ -572,7 +572,10 @@ parameter (400 or 404) is asked once more without it.
     least 0.5; `fetch.verified` true), else uses the first YouTube hit of the right length with no other-version word
     in its title and says `fetch.verified: false` (clients show "unverified recording"; none at all: 404), cuts the part, applies the catalog's MP3 pass, and has the engine match it. It answers like
     `similar` plus a `fetch` field (`source` is `library` or `youtube`); `info=1` gives the song's length for a
-    timeline. Limits: 6 parts a minute per listener, 2 at once, recordings up to 20 minutes. About 5 to 9 s.
+    timeline and starts finding the song's recording in the background (one song at a time), so the first part
+    asked for skips the searches and the download; a part of a song whose recording is known skips the preview
+    too. Limits: 6 parts a minute per listener, 2 at once, recordings up to 20 minutes. About 5 to 9 s for a song
+    not fetched yet, about 3 s once its recording is here (2026-12-16: 3.2 to 3.5 s, of which the engine 1.8 to 2.1 s).
   - **Any part of the song (website only).** The preview is all Soundalike holds, so any other part has to come
     from audio the listener is playing or has. When the answer on screen also has `query.parts.excerpt`
     (`{min_s, max_s, max_bytes}`: an engine with `--excerpts`), the panel gets a row of sources after "The

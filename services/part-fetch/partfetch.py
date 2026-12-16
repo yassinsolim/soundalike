@@ -324,6 +324,23 @@ def fetch_preview(info: dict, directory: Path) -> Path:
     return path
 
 
+def find_recording(info: dict, cache: Path, navidrome: Navidrome | None, preview_fetcher=fetch_preview,
+                   finder=resolve) -> tuple[Path, dict]:
+    """A recording of the song of Deezer's record ``info`` (``finder``), checked against its preview. Without a
+    ``preview_fetcher`` (the recording is known already) the preview is not fetched and ``finder`` gets None."""
+    artist, title = (info.get("artist") or {}).get("name") or "", info.get("title") or ""
+    if not title:
+        raise PartError(404, "unknown track")
+    reference = None
+    if preview_fetcher is not None:
+        with tempfile.TemporaryDirectory(prefix="partfetch-") as work:
+            try:
+                reference = load8(preview_fetcher(info, Path(work)))
+            except ValueError:
+                raise PartError(502, "the preview could not be read") from None
+    return finder(f"{artist} {title}".strip(), reference, cache, float(info["duration"]), navidrome)
+
+
 def make_part(track_id: int, start: float, end: float, cache: Path, navidrome: Navidrome | None,
               lookup=deezer_track, preview_fetcher=fetch_preview, finder=resolve) -> tuple[bytes, dict]:
     """The WAV of seconds ``start`` to ``end`` of the song Deezer calls ``track_id`` and where it came from."""
@@ -336,17 +353,9 @@ def make_part(track_id: int, start: float, end: float, cache: Path, navidrome: N
         raise PartError(404, "the song's length is unknown")
     if end > duration + DURATION_TOLERANCE_S:
         raise PartError(400, f"the song is {duration} s long")
-    artist, title = (info.get("artist") or {}).get("name") or "", info.get("title") or ""
-    if not title:
-        raise PartError(404, "unknown track")
     started = time.monotonic()
+    source, meta = find_recording(info, cache, navidrome, preview_fetcher, finder)
     with tempfile.TemporaryDirectory(prefix="partfetch-") as work:
-        preview_path = preview_fetcher(info, Path(work))
-        try:
-            reference = load8(preview_path)
-        except ValueError:
-            raise PartError(502, "the preview could not be read") from None
-        source, meta = finder(f"{artist} {title}".strip(), reference, cache, float(duration), navidrome)
         out = Path(work) / "part.wav"
         try:
             _cut(source, start, end, out)
