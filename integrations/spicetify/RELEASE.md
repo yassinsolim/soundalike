@@ -65,8 +65,8 @@ the already verified SHA-256.
    node integrations/spicetify/tools/sign-release.cjs `
      --runtime-file integrations/spicetify/soundalike.js `
      --runtime-url "https://raw.githubusercontent.com/yassinsolim/soundalike/$env:RUNTIME_COMMIT/integrations/spicetify/soundalike.js" `
-     --version 2.17.0 `
-     --sequence 23 `
+     --version 2.18.0 `
+     --sequence 24 `
      --out integrations/spicetify/releases/stable-2.json
    ```
 
