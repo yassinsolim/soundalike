@@ -35,6 +35,15 @@ public enum AudioClip {
         return samples.map { $0 * gain }
     }
 
+    /// Exactly `seconds` of `samples` at `sampleRate`: more is cut, and up to 0.1 s too few (resampling can lose a
+    /// few frames) is filled with silence; nil when more is missing. The server refuses a clip under its minimum.
+    public static func exactly(_ samples: [Float], seconds: Double) -> [Float]? {
+        let frames = Int((seconds * Double(sampleRate)).rounded())
+        if samples.count >= frames { return Array(samples.prefix(frames)) }
+        guard frames - samples.count <= sampleRate / 10 else { return nil }
+        return samples + [Float](repeating: 0, count: frames - samples.count)
+    }
+
     /// The first channels of `buffer` mixed to one and converted to `sampleRate`.
     public static func mono(_ buffer: AVAudioPCMBuffer) throws -> [Float] {
         let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false)!

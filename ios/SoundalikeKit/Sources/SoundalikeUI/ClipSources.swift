@@ -4,6 +4,83 @@ import SoundalikeKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// "Your own audio" beside Match a part (not one of its sources), offered only when the server takes clips
+/// (`query.parts.excerpt`) and the host allows them.
+enum ClipSource: String, Identifiable {
+    case listen, file
+
+    var id: String { rawValue }
+}
+
+/// A sheet for one clip source; Apply sends the clip to `POST /api/anysong/excerpt` through the results model.
+struct ClipSheet: View {
+    let source: ClipSource
+    let lengths: [Double]
+    @ObservedObject var player: PreviewPlayer
+    let match: (PartChoice?) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var working: Task<Void, Never>?
+    @State private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    switch source {
+                    case .listen: ListenSource(lengths: lengths, player: player, send: send)
+                    case .file: FileSource(lengths: lengths, player: player, send: send)
+                    }
+                    if working != nil {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Finding soundalikes for your clip…").foregroundStyle(.secondary)
+                        }
+                    }
+                    if let failure {
+                        Text(failure).font(.subheadline).foregroundStyle(.red)
+                    }
+                }
+                .padding()
+                .disabled(working != nil)
+            }
+            .navigationTitle(source == .listen ? "Listen to this part" : "From a file")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if let working {
+                        Button("Cancel") { working.cancel() }
+                    } else {
+                        Button("Close") { dismiss() }
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled(working != nil)
+        .onDisappear {
+            working?.cancel()
+            player.stop()
+        }
+    }
+
+    private func send(_ choice: PartChoice) {
+        player.stop()
+        failure = nil
+        working = Task {
+            do {
+                try await match(choice)
+                working = nil
+                dismiss()
+            } catch is CancellationError {
+                working = nil
+            } catch {
+                working = nil
+                failure = error.localizedDescription
+            }
+        }
+    }
+}
+
 /// "Listen to this part": the song plays out loud in the music app at the part the listener wants, and the
 /// microphone records 10, 15 or 20 seconds of it. The recording stays in memory, is sent once and is not kept.
 struct ListenSource: View {
@@ -24,7 +101,6 @@ struct ListenSource: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Listen to this part").font(.headline)
             Text("Play the song out loud in your music app, at the part you want, and hold your phone near the speaker. Soundalike records a few seconds with the microphone and matches just that. Headphones won't work: the microphone can't hear them.")
                 .font(.subheadline).foregroundStyle(.secondary)
             if recorder.isRecording {
@@ -111,7 +187,6 @@ struct FileSource: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("From a file").font(.headline)
             Text("Pick an audio file of the song. It's read on your phone; only the part you choose is sent, once, and it isn't kept.")
                 .font(.subheadline).foregroundStyle(.secondary)
             Button(file == nil ? "Choose a file" : "Choose another file", systemImage: "doc.badge.plus") { picking = true }
@@ -119,7 +194,10 @@ struct FileSource: View {
             if let file, !usable.isEmpty {
                 Text(file.lastPathComponent).font(.subheadline.weight(.semibold)).lineLimit(1)
                 let playing = player.isActive(Self.playerID)
-                SpanBar(total: duration, span: $span, step: 1, lengths: usable, label: timeLabel, playhead: playing ? player.position : nil)
+                SpanBar(
+                    total: duration, span: $span, step: 1, lengths: usable, label: timeLabel, title: "Part of your file to match",
+                    playhead: playing ? player.position : nil
+                )
                 Text("\(timeLabel(span.start))–\(timeLabel(span.end)) of your file").font(.subheadline.monospacedDigit().weight(.semibold))
                 HStack {
                     Button(playing ? "Stop" : "Play this part", systemImage: playing ? "stop.fill" : "play.fill") {
@@ -178,12 +256,17 @@ struct FileSource: View {
         player.stop()
         failure = nil
         do {
-            let samples = try AudioClip.read(url, from: span.start, to: span.end)
-            guard !AudioClip.isSilent(samples) else {
+            // A little more than the part, as resampling loses a few frames; the server refuses a clip under its minimum.
+            let samples = try AudioClip.read(url, from: span.start, to: min(span.end + 0.1, duration))
+            guard let clip = AudioClip.exactly(samples, seconds: span.length) else {
+                failure = "That part of the file is too short. Pick another part."
+                return
+            }
+            guard !AudioClip.isSilent(clip) else {
                 failure = "That part of the file is silent. Pick another part."
                 return
             }
-            send(.clip(wav: WAV.encode(AudioClip.normalized(samples)), info: ClipInfo(source: .file, start: span.start, end: span.end)))
+            send(.clip(wav: WAV.encode(AudioClip.normalized(clip)), info: ClipInfo(source: .file, start: span.start, end: span.end)))
         } catch {
             failure = error.localizedDescription
         }
@@ -203,6 +286,7 @@ final class ClipRecorder: ObservableObject {
         case permission
         case privateOutput(String)
         case silent
+        case short
         case unavailable
 
         var errorDescription: String? {
@@ -210,6 +294,7 @@ final class ClipRecorder: ObservableObject {
             case .permission: "Soundalike needs the microphone to record a part. Allow it in Settings › Privacy & Security › Microphone."
             case .privateOutput(let name): "Music is playing through \(name), so the microphone can't hear it. Play it out loud on the phone's speaker or a speaker in the room, then try again."
             case .silent: "Soundalike heard almost nothing. Play the song out loud, turn it up, and try again."
+            case .short: "The microphone stopped before the part was recorded. Try again."
             case .unavailable: "The microphone isn't available right now. Try again in a moment."
             }
         }
@@ -246,16 +331,19 @@ final class ClipRecorder: ObservableObject {
         do { try engine.start() } catch { throw Failure.unavailable }
         isRecording = true
         let started = Date()
-        while true {
+        // Waits for the audio the tap has delivered, not for the clock: the tap runs a little behind, and the server
+        // refuses a clip shorter than its minimum. A little more is taken, as resampling loses a few frames.
+        while collector.seconds < seconds + 0.1 {
             let elapsed = Date().timeIntervalSince(started)
-            if elapsed >= seconds { break }
-            remaining = Int((seconds - elapsed).rounded(.up))
+            guard elapsed < seconds + 3 else { throw Failure.short }
+            remaining = max(Int((seconds - elapsed).rounded(.up)), 1)
             level = min(collector.level * 4, 1)
             try await Task.sleep(for: .milliseconds(100))
         }
         let (samples, rate) = collector.take()
-        var clip = try AudioClip.resample(samples, from: rate ?? format.sampleRate)
-        clip = Array(clip.prefix(Int(seconds) * AudioClip.sampleRate))
+        guard let clip = try AudioClip.exactly(AudioClip.resample(samples, from: rate ?? format.sampleRate), seconds: seconds) else {
+            throw Failure.short
+        }
         guard !AudioClip.isSilent(clip) else { throw Failure.silent }
         return clip
     }
@@ -284,6 +372,9 @@ private final class Collector: @unchecked Sendable {
     private var lastLevel: Float = 0
 
     var level: Float { lock.withLock { lastLevel } }
+
+    /// Seconds of audio delivered so far.
+    var seconds: Double { lock.withLock { rate.map { Double(samples.count) / $0 } ?? 0 } }
 
     func append(_ buffer: AVAudioPCMBuffer) {
         guard let data = buffer.floatChannelData else { return }

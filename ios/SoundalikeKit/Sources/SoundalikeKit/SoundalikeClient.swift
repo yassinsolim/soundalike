@@ -5,6 +5,7 @@ import Foundation
 /// Prefers `/api/mobile/similar`, which resolves links server-side and returns
 /// per-platform URLs. Until that route is live (404) or if it fails, falls back to
 /// `/api/anysong/similar` and fills art and ISRC from Deezer's public API.
+/// Parts of the whole song come from the part service, `/api/anysong/part`.
 public struct SoundalikeClient: Sendable {
     public static let defaultBase = URL(string: "https://soundalike.yassin.app")!
 
@@ -12,6 +13,8 @@ public struct SoundalikeClient: Sendable {
     public var useMobileEndpoint: Bool
     public var http: HTTP
     public var resolver: SeedResolver
+    /// Seconds before asking a busy part service again, times the attempt.
+    var busyRetryDelay: Double = 1.5
 
     public init(base: URL = SoundalikeClient.defaultBase, useMobileEndpoint: Bool = true, http: HTTP = HTTP()) {
         self.base = base
@@ -105,6 +108,62 @@ public struct SoundalikeClient: Sendable {
         return url(object["preview"])
     }
 
+    // MARK: /api/anysong/part
+
+    /// What the part service can cut from the whole song (`GET /api/anysong/part?id=<id>&info=1`). Asking also
+    /// starts the server finding the song's recording, so the first part is quicker. Nil when it can't cut parts of
+    /// this song or doesn't answer: the picker then offers the 30-second preview instead.
+    public func songPartLimits(deezerID: Int) async -> SongPartLimits? {
+        let url = base.appendingPathComponent("api/anysong/part").appending(query: ["id": String(deezerID), "info": "1"])
+        guard let (data, response) = try? await http.get(url, timeout: 15, headers: headers) else { return nil }
+        return response.statusCode == 200 ? Self.parseSongPartLimits(data) : nil
+    }
+
+    /// `{"ok": true, "duration": 213, "min_s": 10, "max_s": 30}`; nil for a song shorter than 20 s.
+    static func parseSongPartLimits(_ data: Data) -> SongPartLimits? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["ok"] as? Bool == true,
+              let duration = double(object["duration"]), duration >= 20
+        else { return nil }
+        let shortest = max(double(object["min_s"]) ?? 10, 1)
+        let longest = min(double(object["max_s"]) ?? 30, duration)
+        guard shortest <= longest else { return nil }
+        return SongPartLimits(duration: duration, minSeconds: shortest, maxSeconds: longest)
+    }
+
+    /// Soundalikes for seconds `part` of the whole song (10 to 30 long, `GET /api/anysong/part?id&start&end`): the
+    /// part service finds a recording of the Deezer track, checks it against the preview, cuts the part and has the
+    /// engine match it, in about 3 to 9 seconds. A busy service (503) is asked twice more; 404 means it found no
+    /// recording of the song.
+    public func songPart(seed: Seed, deezerID: Int, part: PartSpan, k: Int = 20) async throws -> SoundalikeResults {
+        let url = base.appendingPathComponent("api/anysong/part").appending(query: [
+            "id": String(deezerID), "start": PartSpan.seconds(part.start), "end": PartSpan.seconds(part.end),
+            "k": String(k), "lang": "same",
+        ])
+        var attempt = 0
+        while true {
+            let (data, response) = try await http.get(url, timeout: 60, headers: headers)
+            switch response.statusCode {
+            case 200:
+                guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw SoundalikeError.server(200) }
+                var known = seed
+                known.deezerID = deezerID
+                var results = try Self.parseAnysong(object, seed: known)
+                results.route = "part"
+                results.part = nil
+                results.songPart = part
+                results.unverified = (object["fetch"] as? [String: Any])?["verified"] as? Bool == false
+                results.matches = await DeezerCatalog(http: http).enrich(results.matches)
+                return results
+            case 503 where attempt < 2:
+                attempt += 1
+                try await Task.sleep(for: .seconds(busyRetryDelay * Double(attempt)))
+            case 404: throw SoundalikeError.noRecording
+            case 429: throw SoundalikeError.rateLimited(retryAfter: Self.retrySeconds(response.value(forHTTPHeaderField: "Retry-After")))
+            default: throw SoundalikeError.server(response.statusCode)
+            }
+        }
+    }
+
     private func platform(_ source: MusicSource) -> String {
         source == .spotify ? "spotify" : "apple"
     }
@@ -168,6 +227,10 @@ public struct SoundalikeClient: Sendable {
 
     public static func parseAnysong(_ data: Data, seed: Seed) throws -> SoundalikeResults {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw SoundalikeError.server(200) }
+        return try parseAnysong(object, seed: seed)
+    }
+
+    static func parseAnysong(_ object: [String: Any], seed: Seed) throws -> SoundalikeResults {
         guard object["ok"] as? Bool == true else { throw SoundalikeError.notInCatalog }
         let rows = (object["results"] as? [String: Any])?["main"] as? [[String: Any]] ?? []
         let matches = rows.compactMap { row -> Match? in
@@ -211,7 +274,7 @@ public struct SoundalikeClient: Sendable {
     public static func excerptError(status: Int, retryAfter: String?, body: Data) -> SoundalikeError? {
         let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         let message = (object?["error"] as? String) ?? ((object?["error"] as? [String: Any])?["message"] as? String) ?? ""
-        let after = retryAfter.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        let after = retrySeconds(retryAfter)
         switch status {
         case 200: return nil
         case 404 where message == "unknown track":
@@ -227,6 +290,11 @@ public struct SoundalikeClient: Sendable {
         case 503: return .busy(retryAfter: after)
         default: return .server(status)
         }
+    }
+
+    /// A `Retry-After` of whole seconds.
+    static func retrySeconds(_ header: String?) -> Int? {
+        header.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
     }
 
     static func int(_ value: Any?) -> Int? {

@@ -49,6 +49,27 @@ public struct ResultActions {
     }
 }
 
+/// Match a part, from the host's `ResultsModel` (`ResultsModel.partActions(allowsClips:)`).
+@MainActor
+public struct PartActions {
+    /// Loads the lists for a part of the song, or the whole preview again (nil); see `ResultsModel.match`.
+    public var match: (PartChoice?) async throws -> Void
+    /// What the part service can cut from the whole song on screen; nil when it can't (the preview is picked instead).
+    public var songLimits: () async -> SongPartLimits?
+    /// Offer a clip from the microphone or a file when the server takes one (the app; not the share extension).
+    public var allowsClips: Bool
+
+    public init(
+        match: @escaping (PartChoice?) async throws -> Void,
+        songLimits: @escaping () async -> SongPartLimits?,
+        allowsClips: Bool
+    ) {
+        self.match = match
+        self.songLimits = songLimits
+        self.allowsClips = allowsClips
+    }
+}
+
 /// The song the music app is playing, so the results list can mark it like Spotify does.
 public struct LiveSong: Equatable, Sendable {
     /// Set while the song was just started from a result and the app hasn't reported it yet.
@@ -79,25 +100,21 @@ public struct ResultsView: View {
     /// The Spotify / Apple Music switch; hidden when the user has only one app to play in.
     let showsTargetPicker: Bool
     @Binding var target: MusicSource
-    /// Loads the lists for a part of the song, or the whole preview again (nil); see `ResultsModel.match`.
-    let matchPart: ((PartChoice?) async throws -> Void)?
-    /// Offer a clip from the microphone or a file when the server takes one (the app; not the share extension).
-    let allowsClips: Bool
+    /// Match a part under the song; hidden without it, and when the answer on screen has no `query.parts`.
+    let parts: PartActions?
     @StateObject private var player = PreviewPlayer()
     @State private var toast: String?
 
     public init(
         state: ResultsState, target: Binding<MusicSource>, actions: ResultActions, live: LiveSong? = nil,
-        showsTargetPicker: Bool = true, matchPart: ((PartChoice?) async throws -> Void)? = nil, allowsClips: Bool = false,
-        retry: (() -> Void)? = nil
+        showsTargetPicker: Bool = true, parts: PartActions? = nil, retry: (() -> Void)? = nil
     ) {
         self.state = state
         self._target = target
         self.actions = actions
         self.live = live
         self.showsTargetPicker = showsTargetPicker
-        self.matchPart = matchPart
-        self.allowsClips = allowsClips
+        self.parts = parts
         self.retry = retry
     }
 
@@ -122,8 +139,8 @@ public struct ResultsView: View {
                 .listRowSeparator(.hidden)
             case .loaded(let results):
                 SeedHeader(seed: results.seed).listRowSeparator(.hidden)
-                if let matchPart, let parts = results.parts {
-                    PartRow(results: results, parts: parts, player: player, allowsClips: allowsClips, match: matchPart)
+                if let parts, let limits = results.parts {
+                    PartRow(results: results, limits: limits, player: player, actions: parts)
                         .listRowSeparator(.hidden)
                 }
                 if showsTargetPicker {

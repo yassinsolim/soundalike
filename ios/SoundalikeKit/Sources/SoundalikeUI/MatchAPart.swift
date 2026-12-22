@@ -1,31 +1,49 @@
 import SoundalikeKit
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// "Match a part" under the seed: shown only when the answer on screen has `query.parts`. The lists then follow
-/// a part of the 30-second preview (`part=`), or, when the server also takes clips (`query.parts.excerpt`) and
-/// the host allows it, a clip of the listener's own audio from the microphone or a file.
+/// "Match a part" under the seed: shown only when the answer on screen has `query.parts`. Its one picker opens on
+/// the whole song, cut by the part service (`GET /api/anysong/part`), and picks a part of the 30-second preview
+/// (`part=`) only when the service can't cut this song. When the server also takes clips (`query.parts.excerpt`)
+/// and the host allows it, "Your own audio" beside it matches a clip from the microphone or a file.
 struct PartRow: View {
     let results: SoundalikeResults
-    let parts: PartLimits
+    let limits: PartLimits
     @ObservedObject var player: PreviewPlayer
-    let allowsClips: Bool
-    let match: (PartChoice?) async throws -> Void
+    let actions: PartActions
     @State private var showsPanel = false
     @State private var resetting = false
     @State private var failure: String?
+    #if os(iOS)
+    @State private var clipSource: ClipSource?
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button { showsPanel = true } label: {
-                HStack(spacing: 6) {
-                    Label("Match a part", systemImage: "waveform.path.ecg")
-                        .font(.subheadline.weight(.semibold))
-                    BetaBadge()
+            HStack(spacing: 8) {
+                Button { showsPanel = true } label: {
+                    HStack(spacing: 6) {
+                        Label("Match a part", systemImage: "waveform.path.ecg")
+                            .font(.subheadline.weight(.semibold))
+                        BetaBadge()
+                    }
                 }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                #if os(iOS)
+                if !clipLengths.isEmpty {
+                    Menu {
+                        Button("Listen to this part", systemImage: "mic.fill") { open(.listen) }
+                        Button("From a file", systemImage: "doc.badge.plus") { open(.file) }
+                    } label: {
+                        Label("Your own audio", systemImage: "mic")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .accessibilityHint("Match a part you play out loud or pick from a file")
+                }
+                #endif
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
             if let chip {
                 HStack(spacing: 8) {
                     Text(chip).font(.footnote.weight(.semibold)).lineLimit(2)
@@ -47,46 +65,162 @@ struct PartRow: View {
             }
         }
         .sheet(isPresented: $showsPanel) {
-            PartPanel(results: results, parts: parts, player: player, allowsClips: allowsClips, match: match)
+            PartPanel(results: results, limits: limits, player: player, actions: actions)
         }
+        #if os(iOS)
+        .sheet(item: $clipSource) { source in
+            ClipSheet(source: source, lengths: clipLengths, player: player, match: actions.match)
+        }
+        #endif
     }
 
-    /// "Matching 0:58–1:13 of the song", "… of the preview", or "Matching your clip (0:00–0:20 of your file)".
+    /// "Matching 1:40–2:05 of the song", "… of the preview", or "Matching your clip (0:00–0:20 of your file)".
     var chip: String? { Self.chip(for: results) }
 
     nonisolated static func chip(for results: SoundalikeResults) -> String? {
         if let clip = results.clip {
             return "Matching your clip (\(timeLabel(clip.start))–\(timeLabel(clip.end)) of your \(clip.source == .file ? "file" : "recording"))"
         }
+        if let song = results.songPart {
+            return "Matching \(timeLabel(song.start))–\(timeLabel(song.end)) of the song" + (results.unverified ? " · unverified recording" : "")
+        }
         guard let part = results.part else { return nil }
-        return "Matching " + PartTimes(parts: results.parts).span(part)
+        return "Matching " + PartTimeline.preview(results.parts ?? PartLimits()).describe(part)
     }
+
+    /// The clip lengths the server takes, or none when it takes no clips or the host offers none.
+    private var clipLengths: [Double] { Self.clipLengths(limits, allowsClips: actions.allowsClips) }
+
+    nonisolated static func clipLengths(_ limits: PartLimits, allowsClips: Bool) -> [Double] {
+        guard allowsClips, let excerpt = limits.excerpt else { return [] }
+        return AudioClip.lengths(for: excerpt)
+    }
+
+    #if os(iOS)
+    private func open(_ source: ClipSource) {
+        player.stop()
+        clipSource = source
+    }
+    #endif
 
     private func wholePreview() {
         resetting = true
         failure = nil
         player.stop()
         Task {
-            do { try await match(nil) } catch { failure = error.localizedDescription }
+            do {
+                try await actions.match(nil)
+            } catch is CancellationError {
+            } catch {
+                failure = error.localizedDescription
+            }
             resetting = false
         }
     }
 }
 
-/// Times on the preview's bar: song times when the server says where the preview starts, else preview times.
-/// The song's length isn't known here, so the usual 0:48 is never assumed.
-struct PartTimes {
+/// The bar a part is picked on: the whole song, cut by the part service, or the 30-second preview.
+struct PartTimeline: Equatable {
+    enum Kind: Equatable { case song, preview }
+
+    let kind: Kind
+    /// Seconds on the bar.
+    let total: Double
+    /// The lengths offered, shortest first, on the 5-second grid.
+    let lengths: [Double]
+    /// Where the bar starts in the song when its times are song times; nil shows preview times.
     let offset: Double?
 
-    init(parts: PartLimits?) {
-        offset = parts?.songOffset
+    static let step: Double = 5
+
+    /// 10 to 30 seconds of the whole song (within what the part service takes), times from 0:00.
+    static func song(_ song: SongPartLimits) -> PartTimeline {
+        let lengths = stride(from: 10.0, through: 30, by: step).filter { $0 >= song.minSeconds && $0 <= song.maxSeconds }
+        return PartTimeline(kind: .song, total: song.duration, lengths: lengths.isEmpty ? [song.minSeconds] : lengths, offset: 0)
     }
 
+    /// 10 to 20 seconds of the preview (within `query.parts`), in song times only when the server says where the
+    /// preview starts: the song's length isn't known here, so the usual 0:48 is never assumed.
+    static func preview(_ limits: PartLimits) -> PartTimeline {
+        let lengths = [10.0, 15, 20].filter { $0 >= limits.minSeconds && $0 <= min(limits.maxSeconds, limits.previewSeconds) }
+        return PartTimeline(kind: .preview, total: limits.previewSeconds, lengths: lengths.isEmpty ? [limits.minSeconds] : lengths, offset: limits.songOffset)
+    }
+
+    var shortest: Double { lengths.first ?? 10 }
+    var longest: Double { min(lengths.last ?? 30, total) }
+
+    /// A second of the bar as shown: m:ss of the song, or of the preview.
     func label(_ seconds: Double) -> String { timeLabel(seconds + (offset ?? 0)) }
 
-    func span(_ part: PartSpan) -> String {
-        "\(label(part.start))–\(label(part.end)) of the \(offset == nil ? "preview" : "song")"
+    /// "1:40–2:05", what the exact field shows and takes.
+    func text(_ span: PartSpan) -> String { "\(label(span.start))–\(label(span.end))" }
+
+    /// "1:40–2:05 of the song", or "0:10–0:25 of the preview" when the preview's place in the song is unknown.
+    func describe(_ span: PartSpan) -> String { text(span) + " of the " + (offset == nil ? "preview" : "song") }
+
+    /// The part shown first: the one the lists are for when the bar takes it, else 15 s a third of the way into
+    /// the song, or 0:10–0:20 of the preview.
+    func initial(_ matched: PartSpan?) -> PartSpan {
+        if let matched { return accepts(matched) ? matched : fit(matched) }
+        switch kind {
+        case .song:
+            let length = lengths.contains(15) ? 15 : shortest
+            let start = (total - length) / 3
+            return fit(PartSpan(start: start, end: start + length))
+        case .preview:
+            return fit(PartSpan(start: 10, end: 10 + shortest))
+        }
     }
+
+    /// The nearest span the bar takes: on the grid, of an offered length, inside the bar.
+    func fit(_ span: PartSpan) -> PartSpan {
+        let length = min(max(snap(span.length), shortest), longest)
+        let start = min(max(snap(span.start), 0), max(total - length, 0))
+        return PartSpan(start: start, end: start + length)
+    }
+
+    /// Inside the bar, and no shorter or longer than the lengths offered.
+    func accepts(_ span: PartSpan) -> Bool {
+        span.start >= 0 && span.end <= total + 0.001 && span.length >= shortest - 0.001 && span.length <= longest + 0.001
+    }
+
+    /// A part typed as "1:40–2:05", "100-125" or "1:40 to 2:05", or only its start ("1:40", keeping `current`'s
+    /// length), in the times the bar shows. Whole seconds, kept off the grid; nil when the bar doesn't take it.
+    func typed(_ text: String, keeping current: PartSpan) -> PartSpan? {
+        let pieces = text.lowercased()
+            .replacingOccurrences(of: "to", with: "-")
+            .components(separatedBy: CharacterSet(charactersIn: "-–—−"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard (1...2).contains(pieces.count), !pieces.contains(where: \.isEmpty) else { return nil }
+        let times = pieces.compactMap(Self.seconds)
+        guard times.count == pieces.count else { return nil }
+        let start = (times[0] - (offset ?? 0)).rounded()
+        let end = times.count == 2 ? (times[1] - (offset ?? 0)).rounded() : start + current.length
+        let span = PartSpan(start: start, end: end)
+        return accepts(span) ? span : nil
+    }
+
+    /// What the exact field takes, shown when it can't use what was typed.
+    var typingHint: String {
+        "Type \(Int(shortest)) to \(Int(longest)) seconds between \(label(0)) and \(label(total)), like \(text(initial(nil)))."
+    }
+
+    /// "1:40" or "100" in seconds.
+    static func seconds(_ text: String) -> Double? {
+        let fields = text.split(separator: ":", omittingEmptySubsequences: false)
+        switch fields.count {
+        case 1:
+            guard let seconds = Double(fields[0]), seconds.isFinite, seconds >= 0 else { return nil }
+            return seconds
+        case 2:
+            guard let minutes = Int(fields[0]), minutes >= 0, let seconds = Double(fields[1]), seconds >= 0, seconds < 60 else { return nil }
+            return Double(minutes) * 60 + seconds
+        default:
+            return nil
+        }
+    }
+
+    private func snap(_ seconds: Double) -> Double { (seconds / Self.step).rounded() * Self.step }
 }
 
 struct BetaBadge: View {
@@ -99,71 +233,46 @@ struct BetaBadge: View {
     }
 }
 
+/// The one picker. It opens on the whole song when the part service can cut it (`?info=1`), and on the 30-second
+/// preview, with "Play this part", when it can't, when the song has no Deezer id, or once a part of the whole song
+/// found no recording of it.
 struct PartPanel: View {
-    enum Source: Hashable { case preview, listen, file }
-
     let results: SoundalikeResults
-    let parts: PartLimits
+    let limits: PartLimits
     @ObservedObject var player: PreviewPlayer
-    let allowsClips: Bool
-    let match: (PartChoice?) async throws -> Void
+    let actions: PartActions
     @Environment(\.dismiss) private var dismiss
-    @State private var source: Source = .preview
-    @State private var span: PartSpan
-    @State private var working = false
+    /// Nil while the song's length is asked for.
+    @State private var timeline: PartTimeline?
+    /// Why the preview is offered instead of the whole song.
+    @State private var notice: String?
+    @State private var span = PartSpan(start: 0, end: 0)
+    @State private var exact = ""
+    @State private var exactRefused = false
+    @FocusState private var typing: Bool
+    @State private var working: Task<Void, Never>?
     @State private var failure: String?
 
-    init(results: SoundalikeResults, parts: PartLimits, player: PreviewPlayer, allowsClips: Bool, match: @escaping (PartChoice?) async throws -> Void) {
-        self.results = results
-        self.parts = parts
-        self.player = player
-        self.allowsClips = allowsClips
-        self.match = match
-        let lengths = Self.previewLengths(parts)
-        let length = lengths.contains(10) ? 10 : lengths.first ?? parts.minSeconds
-        _span = State(initialValue: results.part ?? PartSpan(start: min(10, parts.previewSeconds - length), end: min(10, parts.previewSeconds - length) + length))
-    }
-
-    nonisolated static func previewLengths(_ parts: PartLimits) -> [Double] {
-        let lengths = [10.0, 15, 20].filter { $0 >= parts.minSeconds && $0 <= min(parts.maxSeconds, parts.previewSeconds) }
-        return lengths.isEmpty ? [parts.minSeconds] : lengths
-    }
-
-    /// The clip lengths the server takes, or none when it takes no clips.
-    private var clipLengths: [Double] { Self.clipLengths(parts, allowsClips: allowsClips) }
-
-    /// Clips are offered only when the answer has `parts.excerpt` and the host can record or read files.
-    nonisolated static func clipLengths(_ parts: PartLimits, allowsClips: Bool) -> [Double] {
-        guard allowsClips, let excerpt = parts.excerpt else { return [] }
-        return AudioClip.lengths(for: excerpt)
-    }
+    static let playerID = "match-a-part"
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if !clipLengths.isEmpty {
-                        Picker("Source", selection: $source) {
-                            Text("Preview").tag(Source.preview)
-                            Text("Listen").tag(Source.listen)
-                            Text("File").tag(Source.file)
-                        }
-                        .pickerStyle(.segmented)
-                        .onChange(of: source) { player.stop(); failure = nil }
-                    }
-                    switch source {
-                    case .preview: previewSource
-                    #if os(iOS)
-                    case .listen: ListenSource(lengths: clipLengths, player: player, send: send)
-                    case .file: FileSource(lengths: clipLengths, player: player, send: send)
-                    #else
-                    case .listen, .file: EmptyView()
-                    #endif
-                    }
-                    if working {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(intro).font(.subheadline).foregroundStyle(.secondary)
+                    if let timeline {
+                        picker(timeline)
+                    } else {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Finding soundalikes for this part…").foregroundStyle(.secondary)
+                            Text("Loading the song's length…").foregroundStyle(.secondary)
+                        }
+                    }
+                    if working != nil {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(timeline?.kind == .song ? "Finding a recording and matching this part…" : "Finding soundalikes for this part…")
+                                .foregroundStyle(.secondary)
                         }
                     }
                     if let failure {
@@ -171,79 +280,173 @@ struct PartPanel: View {
                     }
                 }
                 .padding()
+                .onChange(of: span) { _, span in
+                    // What plays must be what is shown.
+                    if player.isActive(Self.playerID) { player.stop() }
+                    if !typing, let timeline { exact = timeline.text(span) }
+                    exactRefused = false
+                }
             }
-            .disabled(working)
             .navigationTitle("Match a part")
             .navigationBarTitleDisplayModeInline()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    if let working {
+                        Button("Cancel") { working.cancel() }
+                    } else {
+                        Button("Close") { dismiss() }
+                    }
+                }
                 ToolbarItem(placement: .principal) {
                     HStack(spacing: 6) { Text("Match a part").font(.headline); BetaBadge() }
                 }
             }
         }
         .presentationDetents([.medium, .large])
-        .onDisappear { player.stop() }
-    }
-
-    private var previewSource: some View {
-        let times = PartTimes(parts: parts)
-        let playing = player.isActive(Self.playerID)
-        return VStack(alignment: .leading, spacing: 14) {
-            Text("The 30-second preview").font(.headline)
-            Text("Pick the part of the preview the soundalikes should follow. Drag the part or its edges, or tap the bar.")
-                .font(.subheadline).foregroundStyle(.secondary)
-            SpanBar(
-                total: parts.previewSeconds, span: $span, step: 5, lengths: Self.previewLengths(parts),
-                label: times.label, playhead: playing ? player.position : nil
-            )
-            Text(times.span(span).prefix(1).uppercased() + times.span(span).dropFirst())
-                .font(.subheadline.monospacedDigit().weight(.semibold))
-            HStack {
-                Button(playing ? "Stop" : "Play this part", systemImage: playing ? "stop.fill" : "play.fill") {
-                    if playing {
-                        player.stop()
-                    } else {
-                        Task { await player.play(id: Self.playerID, url: nil, deezerID: results.seed.deezerID, span: span.start...span.end) }
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(results.seed.deezerID == nil)
-                Spacer()
-                Button("Apply") { send(.preview(span)) }
-                    .buttonStyle(.borderedProminent)
-            }
+        .interactiveDismissDisabled(working != nil)
+        .task { await openPicker() }
+        .onDisappear {
+            working?.cancel()
+            player.stop()
         }
     }
 
-    static let playerID = "match-a-part"
+    private var intro: String {
+        if let notice { return notice }
+        if timeline?.kind == .preview { return "Soundalike hears a 30-second preview. Pick the part of it you care about." }
+        return "Pick any part of the whole song. Soundalike finds a recording, checks it is the preview's, and matches that part in a few seconds; nothing is stored."
+    }
 
-    private func send(_ choice: PartChoice) {
+    @ViewBuilder
+    private func picker(_ timeline: PartTimeline) -> some View {
+        let playing = player.isActive(Self.playerID)
+        let example = timeline.text(timeline.initial(nil))
+        SpanBar(
+            total: timeline.total, span: $span, step: PartTimeline.step, lengths: timeline.lengths, label: timeline.label,
+            title: timeline.kind == .song ? "Part of the whole song to match" : "Part of the preview to match",
+            playhead: timeline.kind == .preview && playing ? player.position : nil
+        )
+        Text(timeline.describe(span) + " · \(Int(span.length.rounded())) s")
+            .font(.subheadline.monospacedDigit().weight(.semibold))
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                TextField("Exact part, like \(example)", text: $exact)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospacedDigit())
+                    .focused($typing)
+                    .exactTimeEntry()
+                    .onSubmit { setExact(timeline) }
+                    .accessibilityLabel("Exact part")
+                    .accessibilityHint("Type its start and end, like \(example)")
+                Button("Set") { setExact(timeline) }
+                    .buttonStyle(.bordered)
+            }
+            if exactRefused {
+                Text(timeline.typingHint).font(.footnote).foregroundStyle(.red)
+            }
+        }
+        HStack {
+            if timeline.kind == .preview {
+                Button(playing ? "Stop" : "Play this part", systemImage: playing ? "stop.fill" : "play.fill") { togglePart() }
+                    .buttonStyle(.bordered)
+                    .disabled(results.seed.deezerID == nil)
+            }
+            Spacer()
+            Button("Apply") { apply(timeline) }
+                .buttonStyle(.borderedProminent)
+                .disabled(working != nil || span == matched(timeline))
+        }
+        if timeline.kind == .song, results.unverified, results.songPart != nil {
+            Text("The part on screen was cut from a recording Soundalike couldn't check against the preview, so it may sit a little earlier or later than you picked.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if timeline.kind == .preview, timeline.offset != nil {
+            Text("Song times assume the preview sits where previews usually do; in a few songs it is elsewhere.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    /// The part the lists on screen are for, on this bar.
+    private func matched(_ timeline: PartTimeline) -> PartSpan? {
+        timeline.kind == .song ? results.songPart : results.part
+    }
+
+    private func openPicker() async {
+        guard timeline == nil else { return }
+        if results.seed.deezerID != nil {
+            if let song = await actions.songLimits() {
+                show(.song(song), around: results.songPart)
+                return
+            }
+            if Task.isCancelled { return }
+            notice = "Parts of the whole song aren't available right now. Pick the part of the 30-second preview you care about."
+        }
+        show(.preview(limits), around: results.part)
+    }
+
+    private func show(_ timeline: PartTimeline, around matched: PartSpan?) {
+        self.timeline = timeline
+        span = timeline.initial(matched)
+        exact = timeline.text(span)
+        exactRefused = false
+    }
+
+    private func setExact(_ timeline: PartTimeline) {
+        guard let typed = timeline.typed(exact, keeping: span) else {
+            exactRefused = true
+            return
+        }
+        typing = false
+        span = typed
+        exact = timeline.text(typed)
+        exactRefused = false
+    }
+
+    private func togglePart() {
+        if player.isActive(Self.playerID) {
+            player.stop()
+        } else {
+            let span = span
+            Task { await player.play(id: Self.playerID, url: nil, deezerID: results.seed.deezerID, span: span.start...span.end) }
+        }
+    }
+
+    private func apply(_ timeline: PartTimeline) {
         player.stop()
-        working = true
+        typing = false
         failure = nil
-        Task {
+        let span = span
+        working = Task {
             do {
-                try await match(choice)
-                working = false
+                try await actions.match(timeline.kind == .song ? .song(span) : .preview(span))
+                working = nil
                 dismiss()
+            } catch is CancellationError {
+                working = nil
+            } catch SoundalikeError.noRecording where timeline.kind == .song {
+                working = nil
+                // The service knew the song's length but found no recording of it: the preview is picked instead.
+                notice = "\(SoundalikeError.noRecording.localizedDescription) Pick the part of the 30-second preview you care about."
+                show(.preview(limits), around: results.part)
             } catch {
-                working = false
+                working = nil
                 failure = error.localizedDescription
             }
         }
     }
 }
 
-/// A bar of the preview, recording or file with the part on it: drag the part, drag an edge, or tap elsewhere
-/// to move it there. The part stays on a grid of `step` seconds and is one of `lengths` long, or in between
-/// when an edge is dragged.
+/// A bar of the song, the preview or a file with the part on it: drag the part, drag an edge, or tap elsewhere to
+/// move it there. The part stays on a grid of `step` seconds and is one of `lengths` long, or in between when an
+/// edge is dragged; −5 s and +5 s move it by exactly 5 seconds.
 struct SpanBar: View {
     let total: Double
     @Binding var span: PartSpan
     let step: Double
     let lengths: [Double]
     let label: (Double) -> String
+    /// What the bar is, for VoiceOver.
+    let title: String
     let playhead: Double?
     @State private var mode: Mode?
     @State private var origin = PartSpan(start: 0, end: 0)
@@ -254,20 +457,19 @@ struct SpanBar: View {
     private var maxLength: Double { min(lengths.max() ?? 20, total) }
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             GeometryReader { geo in
                 let width = geo.size.width
-                let x = { (seconds: Double) in CGFloat(seconds / max(total, 1)) * width }
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.18))
                     RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.3))
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 2))
-                        .frame(width: max(x(span.end) - x(span.start), 12))
-                        .offset(x: x(span.start))
-                    Capsule().fill(Color.accentColor).frame(width: 5, height: 26).offset(x: x(span.start) + 4)
-                    Capsule().fill(Color.accentColor).frame(width: 5, height: 26).offset(x: x(span.end) - 9)
+                        .frame(width: max(x(span.end, width) - x(span.start, width), 12))
+                        .offset(x: x(span.start, width))
+                    Capsule().fill(Color.accentColor).frame(width: 5, height: 26).offset(x: x(span.start, width) + 4)
+                    Capsule().fill(Color.accentColor).frame(width: 5, height: 26).offset(x: x(span.end, width) - 9)
                     if let playhead {
-                        Rectangle().fill(Color.primary).frame(width: 2).offset(x: x(min(max(playhead, 0), total)) - 1)
+                        Rectangle().fill(Color.primary).frame(width: 2).offset(x: x(min(max(playhead, 0), total), width) - 1)
                     }
                 }
                 .contentShape(Rectangle())
@@ -282,7 +484,7 @@ struct SpanBar: View {
             }
             .frame(height: 48)
             .accessibilityElement()
-            .accessibilityLabel("Part to match")
+            .accessibilityLabel(title)
             .accessibilityValue("\(label(span.start)) to \(label(span.end))")
             .accessibilityAdjustableAction { direction in
                 move(by: direction == .increment ? step : -step)
@@ -294,19 +496,31 @@ struct SpanBar: View {
             }
             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             HStack(spacing: 8) {
-                Button("−5 s") { move(by: -5) }.accessibilityLabel("Earlier by 5 seconds")
-                Button("+5 s") { move(by: 5) }.accessibilityLabel("Later by 5 seconds")
-                Spacer()
+                Button("−5 s") { move(by: -5) }
+                    .disabled(span.start <= 0)
+                    .accessibilityLabel("Earlier by 5 seconds")
+                Button("+5 s") { move(by: 5) }
+                    .disabled(span.end >= total)
+                    .accessibilityLabel("Later by 5 seconds")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            HStack(spacing: 6) {
+                Text("Length").font(.caption).foregroundStyle(.secondary)
                 ForEach(lengths, id: \.self) { length in
+                    let chosen = abs(span.length - length) < 0.01
                     Button("\(Int(length)) s") { setLength(length) }
-                        .tint(abs(span.length - length) < 0.01 ? .accentColor : .secondary)
+                        .tint(chosen ? .accentColor : .secondary)
                         .accessibilityLabel("\(Int(length)) seconds long")
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
                 }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
         }
     }
+
+    private func x(_ seconds: Double, _ width: CGFloat) -> CGFloat { CGFloat(seconds / max(total, 1)) * width }
 
     private func snap(_ value: Double) -> Double { (value / step).rounded() * step }
 
@@ -315,9 +529,12 @@ struct SpanBar: View {
         if mode == nil {
             origin = span
             let at = value.startLocation.x
-            let startX = CGFloat(span.start / total) * width, endX = CGFloat(span.end / total) * width
-            if abs(at - startX) < 22 { mode = .start }
-            else if abs(at - endX) < 22 { mode = .end }
+            let startX = x(span.start, width), endX = x(span.end, width), middle = (startX + endX) / 2
+            // An edge takes at most a third of the part, so a narrow part (15 s of a long song) keeps a middle to
+            // move it by.
+            let reach = min(22, max((endX - startX) / 3, 6))
+            if abs(at - startX) <= reach, at <= middle { mode = .start }
+            else if abs(at - endX) <= reach, at >= middle { mode = .end }
             else if at > startX, at < endX { mode = .move }
             else { mode = .place }
         }
@@ -363,6 +580,17 @@ extension View {
         navigationBarTitleDisplayMode(.inline)
         #else
         self
+        #endif
+    }
+
+    /// A keyboard for times such as 1:40-2:05.
+    func exactTimeEntry() -> some View {
+        #if os(iOS)
+        keyboardType(.numbersAndPunctuation)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+        #else
+        autocorrectionDisabled()
         #endif
     }
 }

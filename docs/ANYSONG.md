@@ -642,17 +642,22 @@ parameter (400 or 404) is asked once more without it.
   - **Android app**: also has Any part of the whole song (see its README); the picker opens on it and falls back
     to the preview.
   - **iPhone app** ([`ios/`](../ios/README.md#match-a-part)): "Match a part" (beta) sits under the song in the
-    results, in the app and in the share extension. It opens a bar of the preview with the part on it: drag the
-    part, drag an edge, tap elsewhere, or use the −5 s / +5 s and 10 / 15 / 20 s buttons. "Play this part" plays
-    the span from the preview (`/api/preview`) and Apply reloads the list; a chip ("Matching 0:58–1:13 of the
-    song", then "Whole preview") leads back. Song times are used only when the answer has `song_offset_s`; the app
-    does not know the song's length, so it never assumes 0:48. A newly loaded song starts from its whole preview.
-    When the answer also has `query.parts.excerpt`, the app (not the share extension) adds two sources that reach
-    any part of the song: **Listen** records 10, 15 or 20 s with the microphone while the song plays out loud in
-    the music app (refused with headphones, Bluetooth, AirPlay or a car as the output, and when it heard almost
-    nothing), and **File** decodes an audio file on the phone and sends only the chosen span. Both send a 16-bit
-    mono WAV at 22,050 Hz to `POST /api/anysong/excerpt?id=<seed>`, and the chip reads "Matching your clip
-    (0:00–0:15 of your recording)" or "… of your file". Nothing of the clip is kept.
+    results, in the app and in the share extension, and opens one picker with no choice of source. It opens on the
+    whole song: `?info=1` gives the timeline ("Loading the song's length…" meanwhile), the part is 10 to 30 s on a
+    5-second grid (drag it or its edges, tap the bar, −5 s / +5 s, the length buttons, or type it exactly, such as
+    "1:40–2:05"), and Apply asks `GET /api/anysong/part?id&start&end`; the chip reads "Matching 1:40–2:05 of the
+    song", with "· unverified recording" for `fetch.verified: false`. Only when the song has no Deezer id, `?info=1`
+    fails, or a part of it came back 404 (remembered for the song) is it the 30-second preview's picker: 10 to 20 s,
+    "Play this part" from `/api/preview`, Apply with `part=`, and song times only when the answer has
+    `song_offset_s` (else "of the preview"; the app never assumes 0:48). "Whole preview" leads back, and a newer
+    request or another song cancels the one in flight, so an older answer never replaces newer lists. When the
+    answer also has `query.parts.excerpt`, the app (not the share extension) offers "Your own audio" beside the
+    picker: **Listen to this part** records 10, 15 or 20 s with the microphone while the song plays out loud in the
+    music app (refused with headphones, Bluetooth, AirPlay or a car as the output, and when it heard almost
+    nothing), and **From a file** decodes an audio file on the phone and sends only the chosen span. Both send a
+    16-bit mono WAV at 22,050 Hz to `POST /api/anysong/excerpt?id=<seed>`, and the chip reads "Matching your clip
+    (0:00–0:15 of your recording)" or "… of your file". Nothing of the clip is kept. `/api/mobile/similar` does not
+    pass `parts.excerpt` on yet, so production shows neither.
 - **Which lists follow.** Best matches, Listeners also play and Melody match are read from the one answer, so all
   three follow the part; Listeners also play still starts from the whole song's listeners. The extension's Sounds
   like list (local companion or the older hosted library) always uses the whole song.

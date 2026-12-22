@@ -15,8 +15,10 @@ public enum SharedSettings {
 
 /// What the lists should follow instead of the whole preview.
 public enum PartChoice: Sendable {
-    /// Seconds of the 30-second preview.
+    /// Seconds of the 30-second preview (`part=`).
     case preview(PartSpan)
+    /// Seconds of the whole song, cut by the part service (`GET /api/anysong/part`).
+    case song(PartSpan)
     /// A clip of the listener's own audio as a WAV, sent once and not kept.
     case clip(wav: Data, info: ClipInfo)
 }
@@ -41,6 +43,11 @@ public final class ResultsModel: ObservableObject {
     private var lastRequest: (() async throws -> SoundalikeResults)?
     /// The request for the song on screen, for another part of it.
     private var base: ((PartSpan?) async throws -> SoundalikeResults)?
+    /// The part request in flight. A newer one, or another song, cancels it, so an older answer never replaces
+    /// the lists or the chip of a newer one.
+    private var partTask: Task<SoundalikeResults, Error>?
+    /// What the part service can cut from the song on screen; `limits` is nil once it found no recording of it.
+    private var wholeSong: (deezerID: Int, limits: SongPartLimits?)?
 
     public init(client: SoundalikeClient = SoundalikeClient()) {
         self.client = client
@@ -66,8 +73,32 @@ public final class ResultsModel: ObservableObject {
         start(seed: seed) { try await base(nil) }
     }
 
+    /// What Match a part needs from this model. `allowsClips`: offer a clip from the microphone or a file when the
+    /// server takes one (the app; not the share extension).
+    public func partActions(allowsClips: Bool) -> PartActions {
+        PartActions(
+            match: { [weak self] choice in try await self?.match(choice) },
+            songLimits: { [weak self] in await self?.songPartLimits() },
+            allowsClips: allowsClips
+        )
+    }
+
+    /// What the part service can cut from the whole song on screen (`?info=1`), kept for the song once known.
+    /// Nil without a Deezer id, when the service doesn't answer (asked again next time), and, without asking
+    /// again, once it found no recording of the song: Match a part then picks a part of the preview.
+    public func songPartLimits() async -> SongPartLimits? {
+        guard case .loaded(let current) = state, let id = current.seed.deezerID else { return nil }
+        if let wholeSong, wholeSong.deezerID == id { return wholeSong.limits }
+        let started = Date()
+        let limits = await client.songPartLimits(deezerID: id)
+        EventLog.record("part-info", ["ms": EventLog.ms(since: started), "ok": limits != nil, "duration": limits.map { Int($0.duration) } ?? 0])
+        if let limits, case .loaded(let now) = state, now.seed.deezerID == id { wholeSong = (id, limits) }
+        return limits
+    }
+
     /// Lists for a part of the song on screen, or for the whole preview again (`nil`). The lists on screen
-    /// stay until the new ones arrive; a failure is thrown to the caller and leaves them. History keeps the
+    /// stay until the new ones arrive; a failure is thrown to the caller and leaves them. A newer call, or another
+    /// song, cancels this one, which then throws `CancellationError` and changes nothing. History keeps the
     /// song as it is: only the song is remembered, never a part or a clip.
     public func match(_ choice: PartChoice?) async throws {
         guard case .loaded(let current) = state, let base else { return }
@@ -77,35 +108,63 @@ public final class ResultsModel: ObservableObject {
         switch choice {
         case nil: fields["kind"] = "whole"
         case .preview(let span): fields["kind"] = "preview"; fields["part"] = span.query
+        case .song(let span): fields["kind"] = "song"; fields["part"] = span.query
         case .clip(let wav, let info):
             fields["kind"] = info.source.rawValue
             fields["seconds"] = Int((info.end - info.start).rounded())
             fields["bytes"] = wav.count
         }
-        do {
-            var results: SoundalikeResults
+        partTask?.cancel()
+        let task = Task { () async throws -> SoundalikeResults in
             switch choice {
-            case nil: results = try await base(nil)
-            case .preview(let span): results = try await base(span)
+            case nil: return try await base(nil)
+            case .preview(let span): return try await base(span)
+            case .song(let span):
+                guard let id = current.seed.deezerID else { throw SoundalikeError.noRecording }
+                return try await client.songPart(seed: current.seed, deezerID: id, part: span)
             case .clip(let wav, let info):
-                results = try await client.similar(toClip: wav, seed: current.seed)
+                var results = try await client.similar(toClip: wav, seed: current.seed)
                 results.clip = info
+                return results
             }
-            // Keep the control even if an answer lacks the limits.
-            if results.parts == nil { results.parts = current.parts }
+        }
+        partTask = task
+        do {
+            var results = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            guard partTask == task, !Task.isCancelled else { throw CancellationError() }
+            partTask = nil
+            switch choice {
+            case .song, .clip:
+                // The part service and the engine answer for the clip: the control stays as the song's answer made it.
+                results.parts = current.parts
+            case .preview, nil:
+                // Keep the control even if an answer lacks the limits.
+                if results.parts == nil { results.parts = current.parts }
+            }
             fields["ms"] = EventLog.ms(since: started)
             fields["route"] = results.route
             fields["ok"] = true
+            switch choice {
             // An answer to part= without query.part is for the whole preview: the server ignored the part.
-            if case .preview = choice { fields["echoed"] = results.part != nil }
+            case .preview: fields["echoed"] = results.part != nil
+            case .song: fields["unverified"] = results.unverified
+            case .clip, nil: break
+            }
             EventLog.record("part", fields)
             state = .loaded(results)
         } catch {
+            let latest = partTask == task
+            if latest { partTask = nil }
+            // Whatever a superseded or cancelled request ran into is no news for the caller.
+            let outcome: any Error = latest && !Task.isCancelled ? error : CancellationError()
+            if case .song = choice, outcome as? SoundalikeError == .noRecording, let id = current.seed.deezerID {
+                wholeSong = (id, nil)
+            }
             fields["ms"] = EventLog.ms(since: started)
             fields["ok"] = false
-            fields["error"] = "\(error)"
+            fields["error"] = outcome is CancellationError ? "cancelled" : "\(outcome)"
             EventLog.record("part", fields)
-            throw error
+            throw outcome
         }
     }
 
@@ -116,6 +175,9 @@ public final class ResultsModel: ObservableObject {
 
     private func start(seed: Seed?, _ request: @escaping () async throws -> SoundalikeResults) {
         task?.cancel()
+        partTask?.cancel()
+        partTask = nil
+        wholeSong = nil
         lastRequest = request
         state = .loading(seed)
         let started = Date()

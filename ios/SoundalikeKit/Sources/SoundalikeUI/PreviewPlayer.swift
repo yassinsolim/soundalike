@@ -5,10 +5,11 @@ import SoundalikeKit
 /// Plays Deezer's 30-second previews (or a span of one, or of a file the listener picked) one at a time.
 /// Streams only; nothing is saved.
 ///
-/// Starting pauses whatever else is playing (Spotify, Music). Ending or stopping releases the audio session
-/// with `notifyOthersOnDeactivation`, so the other app may resume instead of staying silenced. A preview
-/// address expires about 15 minutes after the answer that carried it; when playback fails, a new one is
-/// fetched from `/api/preview` and tried once.
+/// Starting pauses whatever else is playing (Spotify, Music). `stop()`, the end of a preview, or a preview that
+/// can't play releases the audio session with `notifyOthersOnDeactivation`, so the other app may resume instead
+/// of staying silenced; going from one preview straight to another keeps it. A preview address expires about 15
+/// minutes after the answer that carried it; when playback fails, a new one is fetched from `/api/preview` and
+/// tried once.
 @MainActor
 public final class PreviewPlayer: ObservableObject {
     @Published public private(set) var playingID: String?
@@ -26,8 +27,13 @@ public final class PreviewPlayer: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
     private var request: Request?
+    /// Set from the moment a preview starts until the audio session is given back.
+    private var holdsSession = false
 
     private struct Request {
+        /// New for every play, so a lookup or a player callback of an earlier play never touches a later one,
+        /// even of the same preview.
+        let token = UUID()
         var id: String
         var deezerID: Int?
         var span: ClosedRange<Double>?
@@ -52,41 +58,49 @@ public final class PreviewPlayer: ObservableObject {
     /// `url`: the preview (or a local file); without one it is fetched by `deezerID`.
     /// `span`: seconds to play, else all of it.
     public func play(id: String, url: URL?, deezerID: Int?, span: ClosedRange<Double>? = nil) async {
-        stop()
+        reset()
         failure = nil
         loadingID = id
-        request = Request(id: id, deezerID: deezerID, span: span, refreshed: url == nil)
+        let request = Request(id: id, deezerID: deezerID, span: span, refreshed: url == nil)
+        self.request = request
         var url = url
         if url == nil, let deezerID { url = try? await client.previewURL(deezerID: deezerID) }
-        guard loadingID == id else { return }
+        guard self.request?.token == request.token else { return }
         guard let url else {
-            fail(id, "There's no preview of this song.")
+            fail(request.token, "There's no preview of this song.")
             return
         }
         start(url)
     }
 
+    /// Stops what plays and gives the audio back to the other app.
+    public func stop() {
+        reset()
+        releaseSession()
+    }
+
     private func start(_ url: URL) {
         guard let request else { return }
-        let id = request.id
+        let token = request.token
         clearPlayer()
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
         #endif
+        holdsSession = true
         let item = AVPlayerItem(url: url)
         if let span = request.span { item.forwardPlaybackEndTime = CMTime(seconds: span.upperBound, preferredTimescale: 600) }
         let player = AVPlayer(playerItem: item)
         self.player = player
         statusObserver = item.observe(\.status) { [weak self] item, _ in
             guard item.status == .failed else { return }
-            Task { @MainActor in self?.retry(id) }
+            Task { @MainActor in self?.retry(token) }
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in
-            MainActor.assumeIsolated { self?.tick(id, time.seconds) }
+            MainActor.assumeIsolated { self?.tick(token, time.seconds) }
         }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.request?.id == id { self?.stop() } }
+            MainActor.assumeIsolated { if self?.request?.token == token { self?.stop() } }
         }
         if let span = request.span, span.lowerBound > 0 {
             player.seek(to: CMTime(seconds: span.lowerBound, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -94,57 +108,61 @@ public final class PreviewPlayer: ObservableObject {
         player.play()
     }
 
-    private func tick(_ id: String, _ seconds: Double) {
-        guard request?.id == id, seconds.isFinite else { return }
+    private func tick(_ token: UUID, _ seconds: Double) {
+        guard let request, request.token == token, seconds.isFinite else { return }
         position = seconds
-        if let span = request?.span {
+        if let span = request.span {
             progress = min(max((seconds - span.lowerBound) / max(span.upperBound - span.lowerBound, 0.1), 0), 1)
         } else if let duration = player?.currentItem?.duration.seconds, duration.isFinite, duration > 0 {
             progress = min(seconds / duration, 1)
         }
-        if loadingID == id, seconds > (request?.span?.lowerBound ?? 0) {
+        if loadingID == request.id, seconds > (request.span?.lowerBound ?? 0) {
             loadingID = nil
-            playingID = id
+            playingID = request.id
         }
     }
 
-    /// The address expired (Deezer answers 403): get a new one once.
-    private func retry(_ id: String) {
-        guard var request, request.id == id else { return }
+    /// The address expired (Deezer answers 403): get a new one once. The audio session stays held meanwhile;
+    /// `stop()` or a failure gives it back.
+    private func retry(_ token: UUID) {
+        guard var request, request.token == token else { return }
         guard !request.refreshed, let deezerID = request.deezerID else {
-            fail(id, "The preview didn't play. Try again in a moment.")
+            fail(token, "The preview didn't play. Try again in a moment.")
             return
         }
         request.refreshed = true
         self.request = request
         clearPlayer()
-        loadingID = id
+        loadingID = request.id
         playingID = nil
         Task {
             let fresh = try? await client.previewURL(deezerID: deezerID)
-            guard self.request?.id == id else { return }
-            if let fresh { start(fresh) } else { fail(id, "The preview didn't play. Try again in a moment.") }
+            guard self.request?.token == token else { return }
+            if let fresh { start(fresh) } else { fail(token, "The preview didn't play. Try again in a moment.") }
         }
     }
 
-    private func fail(_ id: String, _ message: String) {
-        guard request?.id == id else { return }
+    private func fail(_ token: UUID, _ message: String) {
+        guard request?.token == token else { return }
         stop()
         failure = message
     }
 
-    public func stop() {
-        let wasActive = player != nil
+    /// Stops what plays and forgets it, keeping the audio session for what plays next.
+    private func reset() {
         clearPlayer()
         request = nil
         playingID = nil
         loadingID = nil
         progress = 0
         position = 0
+    }
+
+    private func releaseSession() {
+        guard holdsSession else { return }
+        holdsSession = false
         #if os(iOS)
-        if wasActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
     }
 

@@ -13,11 +13,6 @@ public enum MusicSource: String, Codable, Sendable, CaseIterable {
         case .search: "Search"
         }
     }
-
-    private static func after(_ seconds: Int?) -> String {
-        guard let seconds, seconds > 0 else { return "in a moment" }
-        return seconds == 1 ? "in a second" : seconds < 90 ? "in \(seconds) seconds" : "in \((seconds + 59) / 60) minutes"
-    }
 }
 
 /// The song the user asked about.
@@ -105,19 +100,30 @@ public struct SoundalikeResults: Codable, Hashable, Sendable {
     public var matches: [Match]
     /// Which server route answered, for diagnostics.
     public var route: String
-    /// What part of the song the server can match (`query.parts`); nil from a server without parts.
+    /// What part of the song the server can match (`query.parts`); nil from a server without parts. Kept from the
+    /// song's first answer while its parts are matched, so the control stays as it was.
     public var parts: PartLimits?
     /// The part of the preview these lists are for (`query.part`); nil for the whole preview.
     public var part: PartSpan?
+    /// The part of the whole song these lists are for (seconds of the song, cut by the part service); nil otherwise.
+    public var songPart: PartSpan?
+    /// The whole song's part was cut from a recording the server couldn't check against the preview
+    /// (`fetch.verified` false): probably another master, so the part may sit a little earlier or later.
+    public var unverified: Bool
     /// Set when these lists are for a clip of the listener's own audio.
     public var clip: ClipInfo?
 
-    public init(seed: Seed, matches: [Match], route: String, parts: PartLimits? = nil, part: PartSpan? = nil, clip: ClipInfo? = nil) {
+    public init(
+        seed: Seed, matches: [Match], route: String, parts: PartLimits? = nil, part: PartSpan? = nil,
+        songPart: PartSpan? = nil, unverified: Bool = false, clip: ClipInfo? = nil
+    ) {
         self.seed = seed
         self.matches = matches
         self.route = route
         self.parts = parts
         self.part = part
+        self.songPart = songPart
+        self.unverified = unverified
         self.clip = clip
     }
 }
@@ -154,7 +160,21 @@ public struct ExcerptLimits: Codable, Hashable, Sendable {
     }
 }
 
-/// Seconds of the 30-second preview.
+/// What the part service can cut from the whole song (`GET /api/anysong/part?id=<id>&info=1`), in seconds.
+public struct SongPartLimits: Hashable, Sendable {
+    /// The song's length.
+    public var duration: Double
+    public var minSeconds: Double
+    public var maxSeconds: Double
+
+    public init(duration: Double, minSeconds: Double = 10, maxSeconds: Double = 30) {
+        self.duration = duration
+        self.minSeconds = minSeconds
+        self.maxSeconds = maxSeconds
+    }
+}
+
+/// A span in seconds: of the 30-second preview (`part`), of the whole song (`songPart`), or of a recording or file.
 public struct PartSpan: Codable, Hashable, Sendable {
     public var start: Double
     public var end: Double
@@ -208,6 +228,8 @@ public enum SoundalikeError: LocalizedError, Equatable, Sendable {
     case server(Int)
     /// Too many requests; try again after the given seconds.
     case rateLimited(retryAfter: Int?)
+    /// The part service found no recording of the song to cut a part from.
+    case noRecording
     /// The server is busy with another clip; try again after the given seconds.
     case busy(retryAfter: Int?)
     /// A clip the server refused, with a message fit to show.
@@ -220,14 +242,15 @@ public enum SoundalikeError: LocalizedError, Equatable, Sendable {
         case .notInCatalog: "Soundalike doesn't know that song yet."
         case .offline: "Couldn't reach Soundalike. Check your connection and try again."
         case .server(let code): "Soundalike had a problem (\(code)). Try again in a moment."
-        case .rateLimited(let after): "That's a lot of clips at once. Try again \(Self.after(after))."
-        case .busy(let after): "Soundalike is matching another clip. Try again \(Self.after(after))."
+        case .rateLimited(let after): "Too many requests. Try again \(Self.after(after, unknown: "in a minute"))."
+        case .noRecording: "Soundalike couldn't find a recording of this song to cut that part from."
+        case .busy(let after): "Soundalike is matching another clip. Try again \(Self.after(after, unknown: "in a moment"))."
         case .clip(let message): message
         }
     }
 
-    private static func after(_ seconds: Int?) -> String {
-        guard let seconds, seconds > 0 else { return "in a moment" }
+    private static func after(_ seconds: Int?, unknown: String) -> String {
+        guard let seconds, seconds > 0 else { return unknown }
         return seconds == 1 ? "in a second" : seconds < 90 ? "in \(seconds) seconds" : "in \((seconds + 59) / 60) minutes"
     }
 }

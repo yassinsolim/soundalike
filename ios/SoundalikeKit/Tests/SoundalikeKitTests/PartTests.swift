@@ -58,18 +58,25 @@ private func fixture(_ name: String) throws -> Data {
 }
 
 @Suite struct PartLabelTests {
-    @Test func songTimesOnlyWhenTheOffsetIsKnown() {
+    @Test func previewTimesAreSongTimesOnlyWhenTheServerSaysWhereThePreviewIs() {
         let span = PartSpan(start: 10, end: 25)
-        #expect(PartTimes(parts: PartLimits(songOffset: 48)).span(span) == "0:58–1:13 of the song")
-        #expect(PartTimes(parts: PartLimits(songOffset: nil)).span(span) == "0:10–0:25 of the preview")
+        #expect(PartTimeline.preview(PartLimits(songOffset: 48)).describe(span) == "0:58–1:13 of the song")
+        #expect(PartTimeline.preview(PartLimits(songOffset: nil)).describe(span) == "0:10–0:25 of the preview")
     }
 
     @Test func chips() {
         let seed = Seed(title: "a", artist: "b", source: .spotify)
         var results = SoundalikeResults(seed: seed, matches: [], route: "mobile", parts: PartLimits(songOffset: 48), part: PartSpan(start: 10, end: 25))
         #expect(PartRow.chip(for: results) == "Matching 0:58–1:13 of the song")
+        results.parts = PartLimits(songOffset: nil)
+        #expect(PartRow.chip(for: results) == "Matching 0:10–0:25 of the preview")
         results.part = nil
         #expect(PartRow.chip(for: results) == nil)
+        results.songPart = PartSpan(start: 100, end: 125)
+        #expect(PartRow.chip(for: results) == "Matching 1:40–2:05 of the song")
+        results.unverified = true
+        #expect(PartRow.chip(for: results) == "Matching 1:40–2:05 of the song · unverified recording")
+        results.songPart = nil
         results.clip = ClipInfo(source: .file, start: 62, end: 77)
         #expect(PartRow.chip(for: results) == "Matching your clip (1:02–1:17 of your file)")
         results.clip = ClipInfo(source: .recording, start: 0, end: 15)
@@ -77,18 +84,51 @@ private func fixture(_ name: String) throws -> Data {
     }
 
     @Test func clipSourcesOnlyWithExcerpt() {
-        #expect(PartPanel.clipLengths(PartLimits(), allowsClips: true).isEmpty)
+        #expect(PartRow.clipLengths(PartLimits(), allowsClips: true).isEmpty)
         let excerpt = PartLimits(excerpt: ExcerptLimits(minSeconds: 10, maxSeconds: 30, maxBytes: 6_291_456))
-        #expect(PartPanel.clipLengths(excerpt, allowsClips: true) == [10, 15, 20])
-        #expect(PartPanel.clipLengths(excerpt, allowsClips: false).isEmpty)
+        #expect(PartRow.clipLengths(excerpt, allowsClips: true) == [10, 15, 20])
+        #expect(PartRow.clipLengths(excerpt, allowsClips: false).isEmpty)
         // Clamped to the server's limits and size.
         #expect(AudioClip.lengths(for: ExcerptLimits(minSeconds: 12, maxSeconds: 30, maxBytes: 6_291_456)) == [15, 20])
         #expect(AudioClip.lengths(for: ExcerptLimits(minSeconds: 10, maxSeconds: 30, maxBytes: 700_000)) == [10, 15])
     }
 
-    @Test func previewLengthsFollowTheLimits() {
-        #expect(PartPanel.previewLengths(PartLimits()) == [10, 15, 20])
-        #expect(PartPanel.previewLengths(PartLimits(minSeconds: 15)) == [15, 20])
+    @Test func thePreviewTakesTenToTwentySeconds() {
+        let preview = PartTimeline.preview(PartLimits())
+        #expect(preview.lengths == [10, 15, 20])
+        #expect(preview.initial(nil) == PartSpan(start: 10, end: 20))
+        #expect(PartTimeline.preview(PartLimits(minSeconds: 15)).lengths == [15, 20])
+    }
+
+    @Test func theWholeSongTakesTenToThirtySecondsOfAllOfIt() {
+        let song = PartTimeline.song(SongPartLimits(duration: 213))
+        #expect(song.lengths == [10, 15, 20, 25, 30])
+        #expect(song.total == 213)
+        // 15 s a third of the way in, on the 5-second grid.
+        #expect(song.initial(nil) == PartSpan(start: 65, end: 80))
+        #expect(song.describe(PartSpan(start: 100, end: 125)) == "1:40–2:05 of the song")
+        // The part on screen opens as it is, also off the grid.
+        #expect(song.initial(PartSpan(start: 102, end: 127)) == PartSpan(start: 102, end: 127))
+        #expect(PartTimeline.song(SongPartLimits(duration: 213, maxSeconds: 20)).lengths == [10, 15, 20])
+    }
+
+    @Test func anExactPartCanBeTyped() {
+        let song = PartTimeline.song(SongPartLimits(duration: 213))
+        let current = PartSpan(start: 65, end: 80)
+        #expect(song.typed("1:40–2:05", keeping: current) == PartSpan(start: 100, end: 125))
+        #expect(song.typed("100-125", keeping: current) == PartSpan(start: 100, end: 125))
+        #expect(song.typed(" 1:40 to 2:05 ", keeping: current) == PartSpan(start: 100, end: 125))
+        #expect(song.typed("2:00", keeping: current) == PartSpan(start: 120, end: 135))
+        // Longer than 30 s, past the end, backwards, or not a time.
+        #expect(song.typed("100-140", keeping: current) == nil)
+        #expect(song.typed("3:30-3:50", keeping: current) == nil)
+        #expect(song.typed("2:05-1:40", keeping: current) == nil)
+        #expect(song.typed("soon", keeping: current) == nil)
+        #expect(song.typed("", keeping: current) == nil)
+        // The preview takes the times it shows: song times when the server says where it starts.
+        let preview = PartTimeline.preview(PartLimits(songOffset: 48))
+        #expect(preview.typed("0:58–1:13", keeping: current) == PartSpan(start: 10, end: 25))
+        #expect(preview.typed("1:40-2:05", keeping: current) == nil)
     }
 }
 
@@ -129,6 +169,16 @@ private func fixture(_ name: String) throws -> Data {
         #expect(AudioClip.isSilent([Float](repeating: 0.0005, count: 1000)))
         #expect(abs((AudioClip.normalized(tone).map(abs).max() ?? 0) - 0.98) < 0.001)
     }
+
+    @Test func aClipIsExactlyItsLength() {
+        let ten = 10 * AudioClip.sampleRate
+        #expect(AudioClip.exactly([Float](repeating: 0.1, count: ten + 900), seconds: 10)?.count == ten)
+        // Resampling lost a few frames: filled with silence, so the server doesn't refuse it as shorter than 10 s.
+        let filled = AudioClip.exactly([Float](repeating: 0.1, count: ten - 50), seconds: 10)
+        #expect(filled?.count == ten)
+        #expect(filled?.last == 0)
+        #expect(AudioClip.exactly([Float](repeating: 0.1, count: ten - 3_000), seconds: 10) == nil)
+    }
 }
 
 @Suite struct ExcerptErrorTests {
@@ -149,21 +199,40 @@ private func fixture(_ name: String) throws -> Data {
         #expect(error(422, #"{"ok":false,"error":"clip must be 10 to 30 s"}"#)?.errorDescription?.contains("10 to 30 seconds") == true)
         #expect(error(408)?.errorDescription?.contains("too long to upload") == true)
         #expect(error(502) == .server(502))
-        #expect(SoundalikeError.rateLimited(retryAfter: 10).errorDescription == "That's a lot of clips at once. Try again in 10 seconds.")
+        #expect(SoundalikeError.rateLimited(retryAfter: 10).errorDescription == "Too many requests. Try again in 10 seconds.")
         #expect(SoundalikeError.busy(retryAfter: 2).errorDescription == "Soundalike is matching another clip. Try again in 2 seconds.")
     }
 }
 
-/// Answers requests from a closure, so the client's fallbacks run without a network.
+/// Answers requests from a closure, so the client's fallbacks run without a network. `delay` holds an answer back
+/// on the loading thread's run loop; a request cancelled meanwhile is never answered.
 final class StubProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, [String: String], Data))?
-    nonisolated(unsafe) static var requests: [URLRequest] = []
+    nonisolated(unsafe) static var delay: ((URLRequest) -> TimeInterval)?
+    nonisolated(unsafe) private static var log: [URLRequest] = []
+    private static let lock = NSLock()
+    private var timer: Timer?
+
+    static var requests: [URLRequest] { lock.withLock { log } }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.requests.append(request)
+        Self.lock.withLock { Self.log.append(request) }
+        let wait = Self.delay?(request) ?? 0
+        guard wait > 0 else { return answer() }
+        let timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in self?.answer() }
+        RunLoop.current.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    override func stopLoading() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func answer() {
         let (status, headers, body) = Self.handler?(request) ?? (500, [:], Data())
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -171,22 +240,29 @@ final class StubProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
-
     static func client() -> SoundalikeClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubProtocol.self]
-        requests = []
+        lock.withLock { log = [] }
+        handler = nil
+        delay = nil
         return SoundalikeClient(http: HTTP(session: URLSession(configuration: configuration)))
     }
 }
 
-@Suite(.serialized) struct PartRequestTests {
+@Suite(.serialized, .timeLimit(.minutes(1))) struct PartRequestTests {
     let seed = Seed(title: "Blinding Lights", artist: "The Weeknd", source: .spotify, deezerID: 908604612)
 
     private func part(_ request: URLRequest) -> String? {
         URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "part" }?.value
     }
+
+    private func query(_ request: URLRequest) -> [String: String] {
+        let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        return Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var partRequests: [URLRequest] { StubProtocol.requests.filter { $0.url?.path == "/api/anysong/part" } }
 
     @Test func partIsSentAndEchoed() async throws {
         let client = StubProtocol.client()
@@ -247,6 +323,139 @@ final class StubProtocol: URLProtocol {
             try await client.similar(toClip: WAV.encode([0.1]), seed: seed)
         }
     }
+
+    @Test func theSongsLengthComesFromThePartService() async throws {
+        let client = StubProtocol.client()
+        StubProtocol.handler = { _ in (200, [:], Data(#"{"ok": true, "duration": 213, "min_s": 10, "max_s": 30}"#.utf8)) }
+        #expect(await client.songPartLimits(deezerID: 3400077541) == SongPartLimits(duration: 213, minSeconds: 10, maxSeconds: 30))
+        let request = try #require(partRequests.first)
+        #expect(query(request) == ["id": "3400077541", "info": "1"])
+    }
+
+    @Test func withoutTheSongsLengthThePickerTakesThePreview() async {
+        let client = StubProtocol.client()
+        let answers = [
+            (404, #"{"ok": false, "error": "the song's length is unknown"}"#), (200, #"{"ok": false}"#),
+            (200, #"{"ok": true, "duration": 12, "min_s": 10, "max_s": 30}"#), (502, ""),
+        ]
+        for (status, body) in answers {
+            StubProtocol.handler = { _ in (status, [:], Data(body.utf8)) }
+            #expect(await client.songPartLimits(deezerID: 3400077541) == nil)
+        }
+    }
+
+    @Test func aPartOfTheWholeSong() async throws {
+        let client = StubProtocol.client()
+        let body = try fixture("song-part.json")
+        StubProtocol.handler = { request in
+            request.url?.host == "api.deezer.com" ? (200, [:], Data(#"{"isrc":"X","album":{"cover_big":"https://c/x.jpg"}}"#.utf8)) : (200, [:], body)
+        }
+        let results = try await client.songPart(seed: seed, deezerID: 908604612, part: PartSpan(start: 100, end: 125))
+        let request = try #require(partRequests.first)
+        #expect(query(request) == ["id": "908604612", "start": "100", "end": "125", "k": "20", "lang": "same"])
+        #expect(results.route == "part")
+        #expect(results.songPart == PartSpan(start: 100, end: 125))
+        #expect(results.part == nil)
+        #expect(results.unverified)
+        #expect(results.seed == seed)
+        #expect(results.matches.map(\.title) == ["STAY", "Take On Me"])
+        #expect(results.matches.first?.artworkURL != nil)
+    }
+
+    @Test func aBusyPartServiceIsAskedTwiceMore() async throws {
+        var client = StubProtocol.client()
+        client.busyRetryDelay = 0.01
+        let body = try fixture("song-part.json")
+        StubProtocol.handler = { request in
+            if request.url?.host == "api.deezer.com" { return (404, [:], Data()) }
+            return StubProtocol.requests.filter { $0.url?.path == "/api/anysong/part" }.count < 3 ? (503, [:], Data()) : (200, [:], body)
+        }
+        let results = try await client.songPart(seed: seed, deezerID: 908604612, part: PartSpan(start: 100, end: 125))
+        #expect(partRequests.count == 3)
+        #expect(results.songPart == PartSpan(start: 100, end: 125))
+
+        StubProtocol.handler = { _ in (503, [:], Data()) }
+        await #expect(throws: SoundalikeError.server(503)) {
+            try await client.songPart(seed: seed, deezerID: 908604612, part: PartSpan(start: 100, end: 125))
+        }
+    }
+
+    @Test func noRecordingAndTooManyParts() async throws {
+        let client = StubProtocol.client()
+        StubProtocol.handler = { _ in (404, [:], Data(#"{"ok": false, "error": "no recording of this song could be found for that part"}"#.utf8)) }
+        await #expect(throws: SoundalikeError.noRecording) {
+            try await client.songPart(seed: seed, deezerID: 908604612, part: PartSpan(start: 100, end: 125))
+        }
+        StubProtocol.handler = { _ in (429, [:], Data(#"{"ok": false, "error": "too many requests"}"#.utf8)) }
+        await #expect(throws: SoundalikeError.rateLimited(retryAfter: nil)) {
+            try await client.songPart(seed: seed, deezerID: 908604612, part: PartSpan(start: 100, end: 125))
+        }
+        #expect(SoundalikeError.rateLimited(retryAfter: nil).errorDescription == "Too many requests. Try again in a minute.")
+    }
+
+    /// The results model with this song's whole-preview lists on screen. Its own first request is refused, so
+    /// nothing goes into the history.
+    @MainActor private func modelWithLists(_ client: SoundalikeClient) async throws -> (ResultsModel, SoundalikeResults) {
+        let shown = try SoundalikeClient.parseMobile(try fixture("mobile-whole.json"), source: .spotify, sharedURL: nil)
+        StubProtocol.handler = { _ in (500, [:], Data()) }
+        let model = ResultsModel(client: client)
+        model.load(seed: shown.seed)
+        while case .loading = model.state { try await Task.sleep(for: .milliseconds(5)) }
+        model.state = .loaded(shown)
+        return (model, shown)
+    }
+
+    /// PR #137 review: a slow answer for the whole preview must not replace the part of the whole song asked
+    /// for after it, nor its chip.
+    @MainActor @Test func aNewerPartWinsOverAnOlderSlowerAnswer() async throws {
+        let client = StubProtocol.client()
+        let (model, shown) = try await modelWithLists(client)
+        let whole = try fixture("mobile-whole.json")
+        let song = try fixture("song-part.json")
+        StubProtocol.handler = { request in
+            if request.url?.path == "/api/anysong/part" { return (200, [:], song) }
+            if request.url?.path == "/api/mobile/similar" { return (200, [:], whole) }
+            return (404, [:], Data())
+        }
+        StubProtocol.delay = { request in request.url?.path == "/api/mobile/similar" ? 2 : 0 }
+        let older = Task { try await model.match(nil) }
+        try await Task.sleep(for: .milliseconds(200))
+        try await model.match(.song(PartSpan(start: 100, end: 125)))
+        await #expect(throws: CancellationError.self) { try await older.value }
+        guard case .loaded(let results) = model.state else {
+            Issue.record("no lists on screen")
+            return
+        }
+        #expect(results.songPart == PartSpan(start: 100, end: 125))
+        #expect(results.route == "part")
+        #expect(results.unverified)
+        #expect(PartRow.chip(for: results) == "Matching 1:40–2:05 of the song · unverified recording")
+        // The song, and what the control was built from (no clips here), stay as the song's own answer made them.
+        #expect(results.seed == shown.seed)
+        #expect(results.parts == shown.parts)
+    }
+
+    /// A song whose length the part service knows but finds no recording of: the lists stay, and from then on the
+    /// picker takes the preview without asking again.
+    @MainActor @Test func noRecordingKeepsTheListsAndTurnsThePickerToThePreview() async throws {
+        let client = StubProtocol.client()
+        let (model, shown) = try await modelWithLists(client)
+        StubProtocol.handler = { request in
+            request.url?.query?.contains("info=1") == true
+                ? (200, [:], Data(#"{"ok": true, "duration": 200, "min_s": 10, "max_s": 30}"#.utf8))
+                : (404, [:], Data(#"{"ok": false, "error": "no recording of this song could be found for that part"}"#.utf8))
+        }
+        let lengths = { StubProtocol.requests.filter { $0.url?.query?.contains("info=1") == true }.count }
+        #expect(await model.songPartLimits() == SongPartLimits(duration: 200))
+        #expect(await model.songPartLimits() == SongPartLimits(duration: 200))
+        #expect(lengths() == 1)
+        await #expect(throws: SoundalikeError.noRecording) {
+            try await model.match(.song(PartSpan(start: 100, end: 125)))
+        }
+        #expect(model.state == .loaded(shown))
+        #expect(await model.songPartLimits() == nil)
+        #expect(lengths() == 1)
+    }
 }
 
 /// Against production: `SOUNDALIKE_LIVE=1 swift test --filter LiveTests`.
@@ -263,5 +472,18 @@ struct LiveTests {
         let fresh = try await SoundalikeClient().previewURL(deezerID: try #require(results.seed.deezerID))
         #expect(fresh.host?.hasSuffix("dzcdn.net") == true)
         print("live: part \(results.part!.query), parts \(results.parts!), chip \(PartRow.chip(for: results) ?? "-")")
+    }
+
+    /// Agent-hub #454: a part of Manchild (Deezer 3400077541), 1:40–2:05 of the whole song, through the part service.
+    @Test func manchildFromOneFortyToTwoOhFive() async throws {
+        let client = SoundalikeClient()
+        let limits = try #require(await client.songPartLimits(deezerID: 3400077541))
+        #expect(limits.duration > 125)
+        let seed = Seed(title: "Manchild", artist: "Sabrina Carpenter", source: .spotify, deezerID: 3400077541)
+        let results = try await client.songPart(seed: seed, deezerID: 3400077541, part: PartSpan(start: 100, end: 125))
+        #expect(results.route == "part")
+        #expect(results.songPart == PartSpan(start: 100, end: 125))
+        #expect(!results.matches.isEmpty)
+        print("live: Manchild \(limits), \(results.matches.count) matches, chip \(PartRow.chip(for: results) ?? "-"), first \(results.matches.first.map { "\($0.title) — \($0.artist)" } ?? "-")")
     }
 }
