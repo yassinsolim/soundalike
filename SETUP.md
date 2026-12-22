@@ -79,6 +79,8 @@ The Last.fm engine finds similar tracks for *any* song, not just the bundled dat
 - **`Spotify API 403: Forbidden` when using `--playlist`:** your account is not on the app's
   allowlist. Open the app → **Settings → User Management** → add your Spotify account's name and
   email, then run `soundalike login` again. (Reading tracks works without this; only writes need it.)
+- **`Spotify API 429` with "Try again in N seconds":** Spotify is rate limiting your app. Waits of up
+  to 30 seconds are handled for you; longer ones are reported so the command does not hang.
 - **Browser opens but nothing happens:** make sure port `8888` is free, or change both the
   dashboard redirect URI and `.env` to another port (e.g. `http://127.0.0.1:9090/callback`).
 - **`recommend --engine content` finds few matches:** this is expected because the bundled dataset is ~855

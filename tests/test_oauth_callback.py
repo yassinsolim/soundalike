@@ -9,6 +9,7 @@ mocks cannot.
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 import urllib.error
@@ -46,6 +47,15 @@ def _send_redirect(url: str) -> None:
     raise AssertionError(f"Could not reach local callback server: {last_err}")
 
 
+def _connect() -> socket.socket:
+    for _ in range(50):
+        try:
+            return socket.create_connection(("127.0.0.1", 8899), timeout=5)
+        except OSError:
+            time.sleep(0.1)
+    raise AssertionError("Could not reach local callback server")
+
+
 def test_callback_captures_code():
     sink: dict = {}
     thread = _run_callback(REDIRECT, "state-abc", sink)
@@ -69,3 +79,24 @@ def test_callback_reports_provider_error():
     _send_redirect(f"{REDIRECT}?error=access_denied&state=s")
     thread.join(10)
     assert isinstance(sink.get("error"), RuntimeError)
+
+
+def test_callback_ignores_other_browser_requests():
+    sink: dict = {}
+    thread = _run_callback(REDIRECT, "s", sink)
+    with _connect() as browser:
+        browser.sendall(b"GET /favicon.ico HTTP/1.0\r\n\r\n")
+        while browser.recv(1024):
+            pass
+    _send_redirect(f"{REDIRECT}?code=THE_CODE&state=s")
+    thread.join(10)
+    assert sink.get("code") == "THE_CODE", sink
+
+
+def test_callback_is_not_blocked_by_an_idle_connection():
+    sink: dict = {}
+    thread = _run_callback(REDIRECT, "s", sink)
+    with _connect():  # browsers preconnect without sending anything
+        _send_redirect(f"{REDIRECT}?code=THE_CODE&state=s")
+        thread.join(10)
+    assert sink.get("code") == "THE_CODE", sink
