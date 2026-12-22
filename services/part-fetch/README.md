@@ -21,8 +21,9 @@ the clip the first time, 0.5 s for later parts of the same song, 3.5 s in the en
 
 ## Limits
 
-- 6 parts a minute for one listener (burst of 2), 2 clips prepared at once (503 when busy), at most 40 new
-  recordings fetched an hour (429), a recording of at most one hour and 300 MB, a whole recording kept for an hour.
+- 6 parts a minute for one listener (an IPv6 listener is their /64 network; burst of 2), 2 clips prepared at once
+  (503 when busy), at most 40 new recordings fetched an hour (429), a recording of at most 20 minutes and 300 MB, a
+  whole recording kept for an hour. Listeners who ask for the same new recording at once share one download.
 - One engine slot at a time: the engine takes one clip at once, so a busy engine answers 503.
 - Copyright and the terms of the sources are the owner's decision (YouTube downloads need yt-dlp, which breaks
   from time to time and is updated with `pip install -U yt-dlp`).
