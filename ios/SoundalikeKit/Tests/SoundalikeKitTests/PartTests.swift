@@ -98,6 +98,8 @@ private func fixture(_ name: String) throws -> Data {
         #expect(preview.lengths == [10, 15, 20])
         #expect(preview.initial(nil) == PartSpan(start: 10, end: 20))
         #expect(PartTimeline.preview(PartLimits(minSeconds: 15)).lengths == [15, 20])
+        // A server whose shortest part is over 20 s still gets parts it takes.
+        #expect(PartTimeline.preview(PartLimits(minSeconds: 25)).initial(nil) == PartSpan(start: 5, end: 30))
     }
 
     @Test func theWholeSongTakesTenToThirtySecondsOfAllOfIt() {

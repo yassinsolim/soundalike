@@ -146,10 +146,11 @@ struct PartTimeline: Equatable {
         )
     }
 
-    /// 10 to 20 seconds of the preview (within `query.parts`), in song times only when the server says where the
-    /// preview starts: the song's length isn't known here, so the usual 0:48 is never assumed.
+    /// 10 to 20 seconds of the preview (within `query.parts`; longer only when the server's shortest part is), in
+    /// song times only when the server says where the preview starts: the song's length isn't known here, so the
+    /// usual 0:48 is never assumed.
     static func preview(_ limits: PartLimits) -> PartTimeline {
-        let longest = min(limits.maxSeconds, limits.previewSeconds, 20)
+        let longest = min(limits.maxSeconds, limits.previewSeconds, max(20, limits.minSeconds))
         let lengths = [10.0, 15, 20].filter { $0 >= limits.minSeconds && $0 <= longest }
         return PartTimeline(
             kind: .preview, total: limits.previewSeconds, shortest: limits.minSeconds, longest: longest,
