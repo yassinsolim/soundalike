@@ -294,6 +294,14 @@ def build_track_gate_cache(
         for track_id in track_ids
         if str(track_id) in existing_rows
     }
+    if any(
+        row.get("semantic_vocal_state")
+        != CODE_STATES[int(semantic_codes[store_row[int(track_id)]])]
+        for track_id, row in rows.items()
+    ):
+        raise V4TrackGateError(
+            "existing study gate cache was built from other semantic voice states"
+        )
     language_track_ids = []
     if pending_track_ids:
         from panns_inference import AudioTagging, labels
