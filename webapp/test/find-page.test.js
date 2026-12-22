@@ -256,6 +256,41 @@ test("the toggle switches every row to Apple Music and looks up exact links", as
   assert.equal(page.requests.length, 3);
 });
 
+test("a new song's rows get exact links while an older song's lookup is still running", async () => {
+  let release;
+  const page = await open("?title=old&artist=b&platform=apple", (url) => {
+    if (url.startsWith("/api/mobile/similar")) {
+      return answer("apple", [url.includes("old") ? row(1) : row(2)]);
+    }
+    if (url.includes("deezer_id=1001")) {
+      return new Promise((resolve) => { release = () => resolve({ ok: true, exact: false, retry_after: null }); });
+    }
+    return { ok: true, exact: true, url: "https://music.apple.com/us/album/song-2/2?i=3", retry_after: null };
+  });
+  assert.ok(release, "the first song's lookup is running");
+  page.context.location.search = "?title=new&artist=b&platform=apple";
+  page.context.window.dispatch("popstate");
+  await page.settle();
+  release();
+  await page.settle();
+  assert.equal(page.rows()[0].anchor.href, "https://music.apple.com/us/album/song-2/2?i=3");
+});
+
+test("Back to the empty page drops the search that was still running", async () => {
+  let release;
+  const page = await open("?title=a&artist=b", () => new Promise((resolve) => {
+    release = () => resolve(answer("spotify", [row(1)]));
+  }));
+  assert.match(page.elements.status.textContent, /^Finding songs/);
+  page.context.location.search = "";
+  page.context.window.dispatch("popstate");
+  assert.doesNotMatch(page.elements.status.textContent, /^Finding songs/);
+  release();
+  await page.settle();
+  assert.equal(page.rows().length, 0);
+  assert.equal(page.elements.seed.hidden, true);
+});
+
 test("share text, a seed without a platform, and unsafe addresses", async () => {
   const text = "Envolver by Anitta https://music.apple.com/br/album/envolver/1593185587?i=1593185593";
   const page = await open(

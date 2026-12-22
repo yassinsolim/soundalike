@@ -175,7 +175,15 @@ class TitleQualityFilter:
         # songs with generic one-word names.
         if st in rt or rt in st:
             return True
-        return min(len(st), len(rt)) >= 8 and SequenceMatcher(None, st, rt).ratio() >= 0.90
+        if min(len(st), len(rt)) < 8:
+            return False
+        # ratio() is quadratic; its two upper bounds rule out almost every title.
+        matcher = SequenceMatcher(None, st, rt)
+        return (
+            matcher.real_quick_ratio() >= 0.90
+            and matcher.quick_ratio() >= 0.90
+            and matcher.ratio() >= 0.90
+        )
 
 
 # ---------------------------------------------------------------------------

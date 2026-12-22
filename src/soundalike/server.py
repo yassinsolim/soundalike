@@ -34,19 +34,37 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 
+# The same key as webapp/api/_search.py, which is deployed without this package.
+_ASCII_FORMS = str.maketrans({
+    "ø": "o", "đ": "d", "ł": "l", "ı": "i", "æ": "ae", "œ": "oe",
+    "‘": "'", "’": "'", "“": '"', "”": '"',
+})
+# Latin accents, enclosing marks and emoji variation selectors.  Other combining
+# marks are part of the spelling (Thai and Hindi vowels, Japanese voicing).
+_DROPPED_MARKS = re.compile("[\u0300-\u036f\u20d0-\u20ff\ufe00-\ufe0f]")
+
+
 def _norm(s: str) -> str:
     """Canonical match key: strip accents, parenthetical credits/versions, and
     '- Remaster' suffixes — but keep ordinary words like 'with' (so 'Stay With Me'
-    doesn't collapse to 'stay')."""
-    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode()
-    s = s.casefold()
-    s = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", s)   # (feat...)/(Remaster)/[Explicit]
-    s = re.sub(r"\s+-\s+.*$", "", s)               # "- 2011 Remaster" suffix
+    doesn't collapse to 'stay') and the letters of every script. Only blank text
+    has an empty key."""
+    text = str(s).casefold()
+    if not text.isascii():
+        text = unicodedata.normalize("NFKD", text).casefold().translate(_ASCII_FORMS)
+        text = unicodedata.normalize("NFC", "".join(
+            c for c in _DROPPED_MARKS.sub("", text)
+            if c.isascii() or unicodedata.category(c)[0] in "LMN"
+        ))
+    key = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", text)  # (feat...)/(Remaster)/[Explicit]
+    key = re.sub(r"\s+-\s+.*$", "", key)              # "- 2011 Remaster" suffix
+    if not key.strip():                               # "(Nice Dream)" is a whole title
+        key = text
     for sep in (" feat. ", " feat ", " ft. ", " ft ", " featuring "):
-        i = s.find(sep)
+        i = key.find(sep)
         if i > 0:
-            s = s[:i]
-    return " ".join(s.split())
+            key = key[:i]
+    return " ".join(key.split()) or " ".join(str(s).split())  # "★"
 
 
 def _version_penalty(title: str) -> Tuple[int, int]:

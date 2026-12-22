@@ -47,15 +47,34 @@ class handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            n = int(self.headers.get("Content-Length", "0") or "0")
-            data = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            data = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
         except (ValueError, TypeError):
+            data = None
+        if not isinstance(data, dict):
             return self._send(400, {"ok": False, "error": "bad JSON body"})
         try:
+            row = None if data.get("row") is None else int(data["row"])
+            n = int(data.get("n", 20))
+            alpha = None if data.get("alpha") is None else float(data["alpha"])
+            diversity = float(data.get("diversity", 0.15))
+            max_per_artist = int(data.get("max_per_artist", 1))
+            valid = (
+                1 <= n <= 100
+                and (alpha is None or 0 <= alpha <= 1)
+                and 0 <= diversity <= 1
+                and max_per_artist >= 0
+            )
+        except (ValueError, TypeError, OverflowError):
+            valid = False
+        if not valid:
+            return self._send(
+                400, {"ok": False, "error": "invalid recommendation parameters"}
+            )
+        try:
             reco = get_recommender()
-            row = data.get("row")
             if row is None:
-                title, artist = _split(data.get("query", ""))
+                title, artist = _split(str(data.get("query") or ""))
                 if not title:
                     return self._send(400, {"ok": False, "error": "empty query"})
                 row = reco.find_row(title, artist)
@@ -66,11 +85,11 @@ class handler(BaseHTTPRequestHandler):
                                  "The hosted demo covers 272,853 songs; for anything else, "
                                  "run the desktop app (soundalike serve).",
                     })
+            elif not 0 <= row < len(reco.track_ids):
+                return self._send(400, {"ok": False, "error": "unknown song row"})
             res = reco.recommend(
-                int(row), n=int(data.get("n", 20)),
-                alpha=float(data["alpha"]) if data.get("alpha") is not None else None,
-                diversity=float(data.get("diversity", 0.15)),
-                max_per_artist=int(data.get("max_per_artist", 1)))
+                row, n=n, alpha=alpha, diversity=diversity,
+                max_per_artist=max_per_artist)
             self._send(200, res)
         except Exception as e:
             self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})

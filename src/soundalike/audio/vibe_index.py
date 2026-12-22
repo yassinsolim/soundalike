@@ -10,6 +10,7 @@ tempo + timbre are closest — weighted so the low-end and the drops matter most
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -179,6 +180,15 @@ class VibeRecommendation:
         return f"{self.title} — {self.artist}  ({self.score:.3f})"
 
 
+def artist_pattern(artist: Optional[str]) -> Optional[re.Pattern]:
+    """Match an excluded artist inside a casefolded credit, as whole words.
+
+    "Eve" must match "Eve, Gwen Stefani" but not "Steve Lacy".
+    """
+    name = (artist or "").strip().casefold()
+    return re.compile(rf"(?<!\w){re.escape(name)}(?!\w)") if name else None
+
+
 class VibeRecommender:
     """Rank a VibeIndex by weighted vibe-distance to a seed track."""
 
@@ -206,7 +216,7 @@ class VibeRecommender:
         exclude_artist: Optional[str] = None,
     ) -> List[VibeRecommendation]:
         exclude_ids = exclude_ids or set()
-        exclude_artist = (exclude_artist or "").casefold()
+        excluded = artist_pattern(exclude_artist)
         q = self._project(seed_feats)
         dist = np.linalg.norm(self._scaled - q, axis=1)
         scores = 1.0 / (1.0 + dist)
@@ -221,7 +231,7 @@ class VibeRecommender:
             key = f"{e.title.casefold()}::{e.artist.casefold()}"
             if key in seen:
                 continue
-            if exclude_artist and exclude_artist in e.artist.casefold():
+            if excluded and excluded.search(e.artist.casefold()):
                 continue
             seen.add(key)
             results.append(VibeRecommendation(e.title, e.artist, float(scores[int(idx)]), e.track_id))
