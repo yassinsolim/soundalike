@@ -193,6 +193,12 @@ function correctPairs(humanOrder, methodOrder) {
   return correct;
 }
 
+function greatestCommonDivisor(left, right) {
+  return right ? greatestCommonDivisor(right, left % right) : left;
+}
+
+// Cluster means times their common denominator. The sign-flip tests do not
+// depend on scale, and whole numbers keep equal totals equal.
 function clusteredDeltas(observations, clusterKey, value) {
   const clusters = new Map();
   for (const observation of observations) {
@@ -201,9 +207,16 @@ function clusteredDeltas(observations, clusterKey, value) {
     values.push(value(observation));
     clusters.set(key, values);
   }
-  return [...clusters.values()].map(
+  const groups = [...clusters.values()];
+  const denominator = groups.reduce(
+    (multiple, { length }) =>
+      (multiple / greatestCommonDivisor(multiple, length)) * length,
+    1,
+  );
+  return groups.map(
     (values) =>
-      values.reduce((total, current) => total + current, 0) / values.length,
+      values.reduce((total, current) => total + current, 0) *
+      (denominator / values.length),
   );
 }
 
