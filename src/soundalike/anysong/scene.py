@@ -497,7 +497,7 @@ def build(tracks: Mapping[int, int], related: Mapping[int, Sequence[int]], count
 
 
 def _jsonl(path: Path) -> Iterable[dict]:
-    with path.open(encoding="utf-8") as fh:
+    with path.open(encoding="utf-8", errors="replace") as fh:  # a line can be torn inside a character
         for line in fh:
             try:
                 yield json.loads(line)

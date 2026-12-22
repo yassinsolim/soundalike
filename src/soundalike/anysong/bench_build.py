@@ -87,6 +87,13 @@ def _stable_split(key: str, held_out_fraction: float = 0.5) -> str:
     return "held_out" if h < held_out_fraction else "development"
 
 
+def _save_cache(path: Path, cache: dict) -> None:
+    """Replace the ISRC cache in one step, so an interrupted write leaves the previous one readable."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(cache))
+    tmp.replace(path)
+
+
 def _resolve_isrcs(dz: Deezer, isrcs: list[str], title: str, length_ms: int | None,
                    cache: dict) -> dict | None:
     """Resolve a MusicBrainz recording to a Deezer track via its ISRCs.
@@ -101,8 +108,8 @@ def _resolve_isrcs(dz: Deezer, isrcs: list[str], title: str, length_ms: int | No
         else:
             try:
                 meta = dz.track_by_isrc(isrc)
-            except RuntimeError:
-                meta = {}
+            except RuntimeError:  # quota or busy, not "no such track": the next run asks again
+                continue
             cache[isrc] = {k: meta.get(k) for k in ("id", "title", "duration", "preview", "artist", "isrc")} if meta else {}
             meta = cache[isrc]
         if not meta or not meta.get("id"):
@@ -232,9 +239,9 @@ def build_mb_samples(args: argparse.Namespace) -> None:
                                "url": f"https://musicbrainz.org/recording/{q['mbid']}"},
                 })
         if (n + 1) % 200 == 0:
-            cache_path.write_text(json.dumps(cache))
+            _save_cache(cache_path, cache)
             print(f"{n + 1}/{len(picked)} resolved pairs={len(pairs)}", flush=True)
-    cache_path.write_text(json.dumps(cache))
+    _save_cache(cache_path, cache)
     Path(args.out).write_text(json.dumps({"pairs": pairs}, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"wrote {len(pairs)} pairs ({sum(p['split'] == 'held_out' for p in pairs)} held-out)")
 
@@ -269,9 +276,9 @@ def build_mb_covers(args: argparse.Namespace) -> None:
                            "url": f"https://musicbrainz.org/work/{w['work'].get('mbid', '')}"},
             })
         if (n + 1) % 100 == 0:
-            cache_path.write_text(json.dumps(cache))
+            _save_cache(cache_path, cache)
             print(f"{n + 1} works -> {len(groups)} groups", flush=True)
-    cache_path.write_text(json.dumps(cache))
+    _save_cache(cache_path, cache)
     Path(args.out).write_text(json.dumps({"groups": groups}, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"wrote {len(groups)} cover groups")
 
