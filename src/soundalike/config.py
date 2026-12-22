@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Optional
 
 try:  # python-dotenv is an optional ("live") dependency.
-    from dotenv import load_dotenv
+    from dotenv import find_dotenv, load_dotenv
 except ImportError:  # pragma: no cover - exercised only when extra is absent
-    load_dotenv = None  # type: ignore[assignment]
+    find_dotenv = load_dotenv = None  # type: ignore[assignment]
 
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 
@@ -25,7 +25,9 @@ def _load_dotenv(dotenv_path: Optional[str] = None) -> None:
     if dotenv_path:
         load_dotenv(dotenv_path)
     else:
-        # Search upward from the CWD for a .env file.
+        # Search upward from the CWD for a .env file. Without usecwd, dotenv
+        # searches from this module's folder, which only finds a source checkout.
+        load_dotenv(find_dotenv(usecwd=True))
         load_dotenv()
 
 
