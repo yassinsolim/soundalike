@@ -31,26 +31,40 @@ _SEARCH_CATALOG_SHA256 = os.environ.get("SOUNDALIKE_SEARCH_CATALOG_SHA256", "")
 
 _PAREN = re.compile(r"[\(\[][^\)\]]*[\)\]]")
 _DASH_SUFFIX = re.compile(r"\s+-\s+.*$")
+# Letters NFKD leaves whole, and the curly quotes phone keyboards insert.
+_ASCII_FORMS = str.maketrans({
+    "ø": "o", "đ": "d", "ł": "l", "ı": "i", "æ": "ae", "œ": "oe",
+    "‘": "'", "’": "'", "“": '"', "”": '"',
+})
+# Latin accents, enclosing marks and emoji variation selectors.  Other combining
+# marks are part of the spelling (Thai and Hindi vowels, Japanese voicing).
+_DROPPED_MARKS = re.compile("[\u0300-\u036f\u20d0-\u20ff\ufe00-\ufe0f]")
 
 _SEARCH_LOCK = threading.Lock()
 _SEARCH_CATALOG: Optional["SearchCatalog"] = None
 
 
 def _norm(value: str) -> str:
-    """Build the title/artist key shared by autocomplete and recommendation."""
-    value = (
-        unicodedata.normalize("NFKD", str(value))
-        .encode("ascii", "ignore")
-        .decode()
-        .casefold()
-    )
-    value = _PAREN.sub(" ", value)
-    value = _DASH_SUFFIX.sub("", value)
+    """Build the title/artist key shared by autocomplete and recommendation.
+
+    Accents, parentheticals and version suffixes are dropped; letters of every
+    script are kept.  Only blank text has an empty key.
+    """
+    text = str(value).casefold()
+    if not text.isascii():
+        text = unicodedata.normalize("NFKD", text).casefold().translate(_ASCII_FORMS)
+        text = unicodedata.normalize("NFC", "".join(
+            char for char in _DROPPED_MARKS.sub("", text)
+            if char.isascii() or unicodedata.category(char)[0] in "LMN"
+        ))
+    key = _DASH_SUFFIX.sub("", _PAREN.sub(" ", text))
+    if not key.strip():  # "(Nice Dream)" is a whole title
+        key = text
     for separator in (" feat. ", " feat ", " ft. ", " ft ", " featuring "):
-        position = value.find(separator)
+        position = key.find(separator)
         if position > 0:
-            value = value[:position]
-    return " ".join(value.split())
+            key = key[:position]
+    return " ".join(key.split()) or " ".join(str(value).split())  # "★"
 
 
 def _version_penalty(title: str) -> Tuple[int, int]:
@@ -161,14 +175,24 @@ class SearchCatalog:
                 title_rows,
                 key=lambda row: _version_penalty(self.titles[row]),
             )
+        if not normalized_title:
+            return None
+        # A longer title counts only when it holds this one as whole words: "Mø"
+        # is not "Mos Thoser".
+        in_title = re.compile(rf"(?<!\w){re.escape(normalized_title)}(?!\w)")
+        in_artist = re.compile(rf"(?<!\w){re.escape(normalized_artist)}(?!\w)")
         best = None
         for row, candidate_title in enumerate(self._nt):
-            if normalized_title and normalized_title in candidate_title:
-                if not normalized_artist or normalized_artist in self._na[row]:
-                    if candidate_title == normalized_title:
-                        return row
-                    if best is None:
-                        best = row
+            if (
+                normalized_title in candidate_title
+                and normalized_artist in self._na[row]
+                and in_title.search(candidate_title)
+                and (not normalized_artist or in_artist.search(self._na[row]))
+            ):
+                if candidate_title == normalized_title:
+                    return row
+                if best is None:
+                    best = row
         return best
 
     def search(self, query: str, limit: int = 8) -> List[Dict]:
@@ -186,8 +210,15 @@ class SearchCatalog:
         self, normalized_query: str, limit: int
     ) -> Tuple[Tuple[int, str, str], ...]:
         tokens = normalized_query.split()
+        # Every match holds every token, so the longest one rules out most rows.
+        longest = max(tokens, key=len)
+        candidates = [
+            row for row, (title, artist) in enumerate(zip(self._nt, self._na))
+            if longest in title or longest in artist
+        ]
         scored: List[Tuple[int, int, int]] = []
-        for row, title in enumerate(self._nt):
+        for row in candidates:
+            title = self._nt[row]
             artist = self._na[row]
             combined = title + " " + artist
             if title == normalized_query:
