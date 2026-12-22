@@ -533,8 +533,10 @@ const TRACKS = [
 const LEGACY_APIS = ["/api/search", "/api/recommend", "/api/stats", "/api/spicetify_recommend"];
 
 // excerpt: answers POST /api/anysong/excerpt, (query parameters, request) -> response.
+// find: answers /api/anysong/search in place of `tracks`; preview: answers /api/preview.
 function loadMain({
   hash = "", search = "", storage, local, body = mainBestBody, best, tracks = TRACKS, globals, excerpt, part,
+  find, preview,
 } = {}) {
   return loadPage(mainHtml, [inlineScript(mainHtml), searchJs], {
     path: "/",
@@ -557,8 +559,11 @@ function loadMain({
       }
       if (url.pathname === "/api/anysong/excerpt" && excerpt) return excerpt(url.searchParams, init);
       if (url.pathname === "/api/anysong/part" && part) return part(url.searchParams, init);
-      if (url.pathname === "/api/anysong/search") return json(200, { tracks });
+      if (url.pathname === "/api/anysong/search") {
+        return find ? find(url.searchParams, init) : json(200, { tracks });
+      }
       if (url.pathname === "/api/preview") {
+        if (preview) return preview(url.searchParams);
         return json(200, { ok: true, preview: PREVIEW, cover: COVER });
       }
       return json(404, { ok: false });
@@ -566,8 +571,8 @@ function loadMain({
   });
 }
 
-const loadAnysong = ({ hash = `#id=${AMANGA_ID}`, search = "", body = anysongBody, local } = {}) =>
-  loadMain({ hash, search, body, local });
+const loadAnysong = ({ hash = `#id=${AMANGA_ID}`, search = "", body = anysongBody, local, preview } = {}) =>
+  loadMain({ hash, search, body, local, preview });
 const shown = (page) => page.document.querySelector("#matches li.row");
 const selected = (page, key) =>
   page.document.querySelector(`#tab-${key}`).getAttribute("aria-selected");
@@ -697,6 +702,93 @@ test("arrow keys wrap through suggestions and Enter picks one with a preview", a
     page.requests.filter((url) => url.startsWith("/api/anysong/search")).length,
     1,
   );
+});
+
+// A page whose searches are answered by hand: answers[query](response).
+function loadTyping() {
+  const answers = {};
+  const page = loadMain({
+    find: (params, init) => new Promise((resolve, reject) => {
+      answers[params.get("q")] = resolve;
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }),
+  });
+  const input = page.document.querySelector("#q");
+  const type = (value) => {
+    input.focus();
+    input.value = value;
+    input.dispatch("input");
+  };
+  const key = (name, extra) => input.dispatch("keydown", { key: name, ...extra });
+  const options = () => page.document.querySelectorAll("#ac .opt").length;
+  const open = () => input.getAttribute("aria-expanded") === "true";
+  return { page, answers, input, type, key, options, open };
+}
+const songs = (...ids) => json(200, {
+  tracks: ids.map((id) => ({ ...TRACKS[0], id, title: `Song ${id}` })),
+});
+
+test("Enter opens the first hit of what is typed now, never of the query before it", async () => {
+  const { page, answers, type, key, options, open } = loadTyping();
+  type("abba");
+  await waitFor(() => answers.abba);
+  answers.abba(songs(11, 12));
+  await waitFor(() => options() === 2);
+
+  type("queen");
+  assert.equal(open(), false, "the older query's songs are gone");
+  key("Enter");
+  assert.equal(page.hash, "");
+  assert.ok(answers.queen, "Enter does not wait for the typing delay");
+  answers.queen(songs(21, 22));
+  await waitFor(() => page.similar().length);
+  assert.equal(page.similar()[0].get("id"), "21");
+  assert.equal(page.requests.filter((url) => url.includes("q=queen")).length, 1);
+});
+
+test("arrow up starts at the last suggestion, and an input method keeps its own keys", async () => {
+  const { page, answers, input, type, key, options } = loadTyping();
+  type("abba");
+  await waitFor(() => answers.abba);
+  answers.abba(songs(11, 12, 13));
+  await waitFor(() => options() === 3);
+
+  key("Enter", { isComposing: true });
+  key("Enter", { keyCode: 229 });
+  key("ArrowDown", { isComposing: true });
+  assert.equal(page.hash, "");
+  assert.equal(input.getAttribute("aria-activedescendant"), null);
+  key("ArrowUp");
+  assert.equal(input.getAttribute("aria-activedescendant"), "ac-2");
+  key("ArrowUp");
+  assert.equal(input.getAttribute("aria-activedescendant"), "ac-1");
+});
+
+test("Escape also drops the search that is still running", async () => {
+  const { page, answers, type, key, open } = loadTyping();
+  type("abba");
+  await waitFor(() => answers.abba);
+  key("Escape");
+  answers.abba(songs(11));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(open(), false);
+  assert.equal(page.hash, "");
+});
+
+test("a search that finds nothing or fails says so", async () => {
+  const { page, answers, type } = loadTyping();
+  type("zzzz");
+  await waitFor(() => answers.zzzz);
+  answers.zzzz(songs());
+  await waitFor(() => /No songs found/.test(page.text("#ac")));
+  type("abba");
+  await waitFor(() => answers.abba);
+  answers.abba(json(429, { ok: false }));
+  await waitFor(() => /a bit fast/.test(page.text("#ac")));
+
+  // A link that names only a title: a failed search is not a missing song.
+  const link = loadMain({ hash: "#s=Redbone", find: () => json(502, { ok: false }) });
+  await waitFor(() => /Deezer didn't respond/.test(link.text("#out")));
 });
 
 test("the /anysong stub forwards old links to the home page", () => {
@@ -1545,6 +1637,83 @@ test("previews play from the seed card and from each match", async () => {
   assert.equal(shown(page).classList.contains("playing"), true);
   rowButton.click();
   assert.equal(rowButton.textContent, "▶");
+});
+
+test("a preview stopped and started again while it loads plays once and shows as playing", async () => {
+  const answers = [];
+  const page = loadAnysong({ preview: () => new Promise((resolve) => answers.push(resolve)) });
+  await waitFor(() => shown(page));
+  const [audio] = page.audios;
+  // As in a browser, a second start makes the first play() fail.
+  let abort = null;
+  let plays = 0;
+  audio.play = () => {
+    plays += 1;
+    abort?.(new DOMException("interrupted", "AbortError"));
+    return new Promise((resolve, reject) => {
+      abort = reject;
+      setTimeout(() => { audio.paused = false; resolve(); }, 10);
+    });
+  };
+  const button = page.document.querySelector("#matches .pv");
+  answers.length = 0;
+  button.click();
+  button.click();
+  button.click();
+  await waitFor(() => answers.length === 2);
+  answers.forEach((reply) => reply(json(200, { ok: true, preview: PREVIEW, cover: COVER })));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(plays, 1);
+  assert.equal(button.textContent, "⏸");
+});
+
+test("Copy list goes back to its own name after two quick presses", async () => {
+  const timers = [];
+  const page = loadAnysong();
+  await waitFor(() => shown(page));
+  page.context.navigator.clipboard = { writeText: async () => {} };
+  page.context.setTimeout = (run) => timers.push(run);
+  page.context.clearTimeout = (id) => { if (id) timers[id - 1] = () => {}; };
+  const copy = page.document.querySelector("#copy");
+  const label = copy.textContent;
+  for (let press = 1; press <= 2; press += 1) {
+    copy.click();
+    await waitFor(() => timers.length === press);
+  }
+  assert.match(copy.textContent, /^✓ Copied/);
+  timers.forEach((run) => run());
+  assert.equal(copy.textContent, label);
+});
+
+test("Save names the playlist after the list it saves and reports a refused one", async () => {
+  const page = loadAnysong();
+  await waitFor(() => shown(page));
+  vm.runInContext('token = "t"', page.context);
+  const save = page.document.querySelector("#save");
+  const created = [];
+  let addStatus = 201;
+  page.context.open = () => {};
+  page.context.fetch = async (url, init) => {
+    if (url.endsWith("/v1/me")) return json(200, { id: "me" });
+    if (url.includes("/v1/search")) {
+      // The listener opens another song while the list is being looked up.
+      vm.runInContext('lastSeed = { title: "Other" }', page.context);
+      return json(200, { tracks: { items: [{ uri: "spotify:track:1" }] } });
+    }
+    if (url.endsWith("/playlists")) {
+      created.push(JSON.parse(init.body).name);
+      return json(201, { id: "p" });
+    }
+    return json(addStatus, {});
+  };
+  save.click();
+  await waitFor(() => /Saved \d+ songs/.test(save.textContent));
+  assert.deepEqual(created, ["soundalike · Amanga"]);
+
+  addStatus = 500;
+  save.disabled = false;
+  save.click();
+  await waitFor(() => save.textContent === "✕ save failed");
 });
 
 test("Copy list, Share, Open in Spotify and Save use the list on screen", async () => {

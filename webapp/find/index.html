@@ -125,6 +125,7 @@ const ANSWER_MAX_AGE_MS = 4 * 60 * 1000;
 const UPGRADE_LIMIT = 12;
 const $ = (id) => document.getElementById(id);
 const form = $("form"), input = $("link"), status = $("status"), list = $("list");
+const INTRO = status.textContent;
 const state = { answer: null, platform: "spotify", rows: [], upgrades: 0, queue: [], busy: false, token: 0, search: "", part: null, limits: null, draft: null, seedPreview: null };
 const audio = new Audio();
 audio.preload = "none";
@@ -412,8 +413,8 @@ function wantExact(entry) {
 async function pump() {
   if (state.busy) return;
   state.busy = true;
-  const token = state.token;
-  while (state.queue.length && state.upgrades < UPGRADE_LIMIT && token === state.token) {
+  while (state.queue.length && state.upgrades < UPGRADE_LIMIT) {
+    const token = state.token;
     const entry = state.queue.shift();
     const platform = state.platform;
     if (rowLink(entry.row).exact || entry.asked?.[platform]) continue;
@@ -423,7 +424,7 @@ async function pump() {
     if (state.answer.query.storefront) query.set("storefront", state.answer.query.storefront);
     let body = null;
     try { body = await (await fetch(`${LINK_API}?${query}`)).json(); } catch {}
-    if (token !== state.token) break;
+    if (token !== state.token) continue; // a newer answer's rows are queued now
     if (body && body.ok && body.exact && safeUrl(body.url)) {
       entry.row[platform === "apple" ? "apple_music_url" : "spotify_url"] = body.url;
       entry.row[platform === "apple" ? "apple_exact" : "spotify_exact"] = true;
@@ -556,6 +557,7 @@ async function load(query) {
   stopPreview();
   closePanel();
   state.token += 1;
+  state.queue = [];
   $("seed").hidden = true;
   $("part").hidden = true;
   $("bar").hidden = true;
@@ -608,6 +610,10 @@ function start() {
   state.search = location.search;
   const query = apiQuery(state.search);
   if (!query) {
+    // Back to the empty page: a search still running must not fill it.
+    state.token += 1;
+    state.queue = [];
+    setStatus(INTRO, false);
     stopPreview();
     closePanel();
     list.replaceChildren();
