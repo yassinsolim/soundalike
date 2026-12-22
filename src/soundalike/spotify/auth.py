@@ -16,18 +16,20 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import queue
 import secrets
 import threading
 import time
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass, asdict
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import List, Optional
 
 import requests
 
+from .._files import atomic_write
 from ..config import Config, cache_dir
 
 AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
@@ -101,49 +103,75 @@ class Token:
         return cls(**json.loads(text))
 
 
-class _CallbackHandler(BaseHTTPRequestHandler):
-    result: dict = {}
+def _callback_handler(callback_path: str, results: "queue.Queue[dict]"):
+    class CallbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 (http.server API)
+            parsed = urllib.parse.urlparse(self.path)
+            params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            # Browsers also ask this port for things like /favicon.ico; only the
+            # redirect itself may end the wait.
+            if (parsed.path or "/") != callback_path or not params.keys() & {"code", "error"}:
+                self.send_error(404)
+                return
+            heading = "complete" if "code" in params else "failed"
+            body = (
+                "<html><body style='font-family:sans-serif'>"
+                f"<h2>Authorization {heading}.</h2>"
+                "<p>You can close this tab and return to the terminal.</p>"
+                "</body></html>"
+            )
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body.encode("utf-8"))
+            finally:
+                results.put(params)
 
-    def do_GET(self):  # noqa: N802 (http.server API)
-        parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
-        _CallbackHandler.result = {k: v[0] for k, v in params.items()}
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.end_headers()
-        ok = "code" in _CallbackHandler.result
-        body = (
-            "<html><body style='font-family:sans-serif'>"
-            f"<h2>{'Authorization complete.' if ok else 'Authorization failed.'}</h2>"
-            "<p>You can close this tab and return to the terminal.</p>"
-            "</body></html>"
-        )
-        self.wfile.write(body.encode("utf-8"))
+        def log_message(self, *args):  # silence the default stderr logging
+            return
 
-    def log_message(self, *args):  # silence the default stderr logging
-        return
+    return CallbackHandler
 
 
-def _wait_for_callback(redirect_uri: str, expected_state: str, timeout: int = 300) -> str:
+def _wait_for_callback(redirect_uri: str, expected_state: str, timeout: float = 300) -> str:
     parsed = urllib.parse.urlparse(redirect_uri)
     host, port = parsed.hostname or "127.0.0.1", parsed.port or 80
-    _CallbackHandler.result = {}
-    server = HTTPServer((host, port), _CallbackHandler)
-    server.timeout = timeout
+    results: "queue.Queue[dict]" = queue.Queue()
+    # Threaded, because browsers open idle speculative connections that would
+    # block a single-threaded server ahead of the real redirect.
+    server = ThreadingHTTPServer((host, port), _callback_handler(parsed.path or "/", results))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = results.get(timeout=timeout)
+    except queue.Empty:
+        raise TimeoutError(
+            "Timed out waiting for the Spotify authorization redirect."
+        ) from None
+    finally:
+        server.shutdown()
+        server.server_close()
 
-    thread = threading.Thread(target=server.handle_request)
-    thread.start()
-    thread.join(timeout)
-    server.server_close()
-
-    result = _CallbackHandler.result
-    if not result:
-        raise TimeoutError("Timed out waiting for the Spotify authorization redirect.")
     if "error" in result:
         raise RuntimeError(f"Spotify authorization error: {result['error']}")
     if result.get("state") != expected_state:
         raise RuntimeError("State mismatch in OAuth callback (possible CSRF).")
     return result["code"]
+
+
+def _request_token(data: dict, previous: Optional[Token] = None) -> Token:
+    response = requests.post(TOKEN_URL, data=data, timeout=30)
+    if response.ok:
+        return Token.from_response(response.json(), previous=previous)
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        body = {}
+    detail = body.get("error_description") or body.get("error") or f"HTTP {response.status_code}"
+    hint = " Run `soundalike login` again." if body.get("error") == "invalid_grant" else ""
+    raise RuntimeError(f"Spotify refused the token request: {detail}.{hint}")
 
 
 class SpotifyAuth:
@@ -165,12 +193,13 @@ class SpotifyAuth:
         if self.token_path.exists():
             try:
                 return Token.from_json(self.token_path.read_text(encoding="utf-8"))
-            except (ValueError, KeyError):
+            except (TypeError, ValueError):
                 return None
         return None
 
     def save_token(self, token: Token) -> None:
-        self.token_path.write_text(token.to_json(), encoding="utf-8")
+        with atomic_write(self.token_path, mode=0o600) as handle:
+            handle.write(token.to_json().encode("utf-8"))
 
     # ------------------------------------------------------------------- flow
     def authorize_interactive(self, open_browser: bool = True) -> Token:
@@ -202,9 +231,7 @@ class SpotifyAuth:
             "client_id": self.config.spotify_client_id,
             "code_verifier": verifier,
         }
-        response = requests.post(TOKEN_URL, data=data, timeout=30)
-        response.raise_for_status()
-        return Token.from_response(response.json())
+        return _request_token(data)
 
     def refresh(self, token: Token) -> Token:
         if not token.refresh_token:
@@ -214,9 +241,7 @@ class SpotifyAuth:
             "refresh_token": token.refresh_token,
             "client_id": self.config.spotify_client_id,
         }
-        response = requests.post(TOKEN_URL, data=data, timeout=30)
-        response.raise_for_status()
-        refreshed = Token.from_response(response.json(), previous=token)
+        refreshed = _request_token(data, previous=token)
         self.save_token(refreshed)
         return refreshed
 

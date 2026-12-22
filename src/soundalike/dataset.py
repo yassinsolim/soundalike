@@ -121,6 +121,8 @@ class Dataset:
 
     def find_all(self, title: str, artist: Optional[str] = None) -> List[int]:
         tkey = _normalize_key(title)
+        if not tkey:  # "" is a substring of every title
+            return []
         frame = self.frame
         exact = frame.index[frame["_title_key"] == tkey].tolist()
         if not exact:

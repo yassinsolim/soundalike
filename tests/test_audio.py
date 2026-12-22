@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import requests
 
 from soundalike.audio.features import (
     FEATURE_NAMES,
     AcousticFeatures,
     features_from_signal,
 )
-from soundalike.audio.previews import DeezerTrack, _parse_track
+from soundalike.audio.previews import DeezerClient, DeezerTrack, _parse_track
 from soundalike.audio.recommender import AudioSimilarityRecommender
 from soundalike.audio.store import FeatureStore
 
@@ -142,3 +143,53 @@ def test_audio_recommender_uses_cache(tmp_path):
 
     rec.recommend([("Seed Low", "ArtLow")], n=3)
     assert calls["n"] == first  # second run fully served from cache
+
+
+@pytest.mark.parametrize("text", ["", "[]", "null", '{"deezer:1": 1}', '{"deezer:1": {}}'])
+def test_damaged_feature_store_starts_empty(tmp_path, text):
+    path = tmp_path / "cache.json"
+    path.write_text(text, encoding="utf-8")
+    assert len(FeatureStore(path=path)) == 0
+
+
+def test_interrupted_run_keeps_finished_fingerprints(tmp_path):
+    def interrupted(path: str) -> AcousticFeatures:
+        if path.endswith("4.mp3"):
+            raise KeyboardInterrupt
+        return features_from_signal(_sine(440.0), 22050)
+
+    path = tmp_path / "c.json"
+    rec = AudioSimilarityRecommender(
+        client=_FakeCatalog(), store=FeatureStore(path=path), analyzer=interrupted
+    )
+    with pytest.raises(KeyboardInterrupt):
+        rec.recommend([("Seed Low", "ArtLow")], n=3)
+    assert len(FeatureStore(path=path)) == 3
+
+
+def test_unanalyzable_seed_is_an_error_not_nan_scores(tmp_path):
+    def analyzer(path: str) -> AcousticFeatures:
+        if path.endswith("1.mp3"):
+            raise ValueError("Empty audio signal.")
+        return features_from_signal(_sine(440.0), 22050)
+
+    rec = AudioSimilarityRecommender(
+        client=_FakeCatalog(), store=FeatureStore(path=tmp_path / "c.json"), analyzer=analyzer
+    )
+    with pytest.raises(RuntimeError, match="any seed song"):
+        rec.recommend([("Seed Low", "ArtLow")], n=3)
+
+
+@pytest.mark.parametrize("error", [requests.ConnectionError("reset"), RuntimeError("no data")])
+def test_candidates_survive_a_neighbour_that_fails(monkeypatch, error):
+    client = DeezerClient()
+    monkeypatch.setattr(client, "related_artists", lambda *_a: [20, 30])
+
+    def top_tracks(artist_id, limit):
+        if artist_id == 20:
+            raise error
+        return [DeezerTrack(artist_id, "Song", "Artist", artist_id, "preview")]
+
+    monkeypatch.setattr(client, "artist_top_tracks", top_tracks)
+    seed = DeezerTrack(1, "Seed", "Artist", 10, "preview")
+    assert set(client.gather_candidates([seed])) == {10, 30}

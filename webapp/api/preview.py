@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 PRODUCTION_ORIGIN = "https://soundalike.yassin.app"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_SAFE_TRACK_ID = (1 << 53) - 1
+_DEEZER_NOT_FOUND = 800
 
 
 def _allowed_cors_origin(origin):
@@ -108,6 +109,10 @@ class handler(BaseHTTPRequestHandler):
                 f"https://api.deezer.com/track/{tid}", timeout=15
             ) as r:
                 data = json.loads(r.read().decode("utf-8"))
+            # Deezer reports a used-up quota as HTTP 200 with an error body.
+            error = data.get("error")
+            if error and error.get("code") != _DEEZER_NOT_FOUND:
+                return self._send(502, {"ok": False, "error": "deezer error"})
             preview = data.get("preview") or ""
             cover = ((data.get("album") or {}).get("cover_medium")) or ""
             if not preview:

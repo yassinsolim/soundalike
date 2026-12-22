@@ -540,6 +540,29 @@ def test_preview_accepts_trusted_dzcdn_and_drops_untrusted_cover(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (4, (502, {"ok": False, "error": "deezer error"})),
+        (800, (404, {"ok": False, "error": "no preview"})),
+    ],
+)
+def test_preview_separates_deezer_errors_from_missing_tracks(monkeypatch, code, expected):
+    preview = _preview_module()
+    request = object.__new__(preview.handler)
+    request.path = "/api/preview?id=3135556"
+    request.headers = {}
+    sent = []
+    request._send = lambda status, obj: sent.append((status, obj))
+    monkeypatch.setattr(
+        preview.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _Upstream({"error": {"type": "Exception", "code": code}}),
+    )
+    request.do_GET()
+    assert sent == [expected]
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "http://cdns-preview-a.dzcdn.net/stream.mp3",

@@ -23,12 +23,14 @@ export function SearchScreen({ onPick }: Props) {
   const [query, setQuery] = useState("");
   const [tracks, setTracks] = useState<CatalogTrack[]>([]);
   const [searching, setSearching] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
   const controller = useRef<AbortController | null>(null);
 
   const run = useCallback(async (value: string) => {
     controller.current?.abort();
     const next = new AbortController();
     controller.current = next;
+    setFailure(null);
     if (value.trim().length < 2) {
       setTracks([]);
       setSearching(false);
@@ -38,8 +40,11 @@ export function SearchScreen({ onPick }: Props) {
     try {
       const hits = await searchCatalog(value, 15, next.signal);
       if (!next.signal.aborted) setTracks(hits);
-    } catch {
-      if (!next.signal.aborted) setTracks([]);
+    } catch (error) {
+      if (!next.signal.aborted) {
+        setTracks([]);
+        setFailure(error instanceof Error ? error.message : "Search failed.");
+      }
     } finally {
       if (!next.signal.aborted) setSearching(false);
     }
@@ -86,14 +91,17 @@ export function SearchScreen({ onPick }: Props) {
           ) : (
             <View style={styles.empty}>
               <Text style={styles.emptyTitle}>
-                {query.trim().length >= 2
-                  ? "Nothing matched that."
-                  : "Find songs that sound alike"}
+                {failure
+                  ? "Search did not work"
+                  : query.trim().length >= 2
+                    ? "Nothing matched that."
+                    : "Find songs that sound alike"}
               </Text>
               <Text style={styles.emptyBody}>
-                {query.trim().length >= 2
-                  ? `The library holds ${CATALOG_SIZE_LABEL} tracks, so newer or very niche songs may be missing.`
-                  : `Type a song above, or open a track in Spotify, tap Share, and pick Soundalike. Matching runs against ${CATALOG_SIZE_LABEL} tracks.`}
+                {failure ??
+                  (query.trim().length >= 2
+                    ? `The library holds ${CATALOG_SIZE_LABEL} tracks, so newer or very niche songs may be missing.`
+                    : `Type a song above, or open a track in Spotify, tap Share, and pick Soundalike. Matching runs against ${CATALOG_SIZE_LABEL} tracks.`)}
               </Text>
             </View>
           )

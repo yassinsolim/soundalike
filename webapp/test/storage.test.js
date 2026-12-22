@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import {
+import fsPromises, {
   mkdtemp,
+  open,
   readdir,
   readFile,
   rm,
@@ -8,6 +9,7 @@ import {
   writeFile,
   mkdir,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -267,4 +269,41 @@ test("storage fails closed when the root is not configured", async () => {
   } finally {
     if (saved !== undefined) process.env.SOUNDALIKE_STORAGE_DIR = saved;
   }
+});
+
+test("a write that fails leaves no temporary file behind", async (t) => {
+  await withStorage(async (storage, root) => {
+    const probe = await open(join(root, "probe"), "w");
+    const FileHandle = Object.getPrototypeOf(probe);
+    await probe.close();
+    t.mock.method(FileHandle, "writeFile", async () => {
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    });
+    await assert.rejects(storage.put("a/full.json", "{}\n", JSON_PUT), {
+      code: "ENOSPC",
+    });
+    assert.deepEqual(await readdir(join(root, "a")), []);
+  });
+});
+
+test("list skips an object deleted while it is listing", async (t) => {
+  await withStorage(async (storage, root) => {
+    await storage.put("a/gone.json", "{}\n", JSON_PUT);
+    await storage.put("a/kept.json", "{}\n", JSON_PUT);
+    const { lstat } = fsPromises;
+    const mocked = t.mock.method(fsPromises, "lstat", async (path, ...rest) => {
+      if (String(path).endsWith("gone.json")) {
+        await rm(join(root, "a", "gone.json"), { force: true });
+      }
+      return lstat(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      const { blobs } = await storage.list({ prefix: "a/" });
+      assert.deepEqual(blobs.map((blob) => blob.pathname), ["a/kept.json"]);
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
 });

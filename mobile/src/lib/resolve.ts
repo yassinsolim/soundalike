@@ -6,7 +6,9 @@ import type { CatalogTrack, SharedTrack } from "./types";
 const DIACRITICS = /[\u0300-\u036f]/g;
 const NON_ALPHANUMERIC = /[^\p{L}\p{N}]+/gu;
 const TRAILING_VARIANT = /\s*[([][^)\]]*[)\]]\s*$|\s+-\s+[^-]*$/u;
-const FEATURED = /\s*(?:feat\.?|ft\.?|featuring|with)\s+.*$/iu;
+// "with" only credits a guest inside brackets: "Stay With Me" is a whole title.
+const FEATURED = /[\s([]+(?:feat\.?|ft\.?|featuring)\s+.*$|\s*[([]\s*with\s+.*$/iu;
+const ARTIST_SEPARATOR = /\s*[,&]\s+|[\s([]+(?:feat\.?|ft\.?|featuring|x|and)\s+/iu;
 
 export function normalize(value: string): string {
   return value
@@ -29,14 +31,18 @@ export function coreTitle(value: string): string {
 }
 
 export function primaryArtist(value: string): string {
-  return normalize(value.split(/\s*(?:,|&|feat\.?|ft\.?|featuring|x|and)\s+/iu)[0] || value);
+  return normalize(value.split(ARTIST_SEPARATOR)[0] || value);
 }
 
 /** Expands spotify.link short links by reading the final URL after redirects. */
 export async function expandShortLink(url: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    const response = await fetchWithTimeout(url, RESOLVE_TIMEOUT_MS, signal);
-    return parseTrackId(response.url ?? "");
+    return await fetchWithTimeout(
+      url,
+      RESOLVE_TIMEOUT_MS,
+      (response) => parseTrackId(response.url ?? ""),
+      signal
+    );
   } catch {
     return null;
   }
@@ -50,18 +56,20 @@ export async function fetchOEmbed(
   signal?: AbortSignal
 ): Promise<OEmbed | null> {
   try {
-    const response = await fetchWithTimeout(
+    return await fetchWithTimeout(
       `https://open.spotify.com/oembed?url=${encodeURIComponent(trackUrl(trackId))}`,
       RESOLVE_TIMEOUT_MS,
+      async (response) => {
+        if (!response.ok) return null;
+        const payload = await response.json();
+        return {
+          title: typeof payload?.title === "string" ? payload.title : undefined,
+          thumbnail_url:
+            typeof payload?.thumbnail_url === "string" ? payload.thumbnail_url : undefined,
+        };
+      },
       signal
     );
-    if (!response.ok) return null;
-    const payload = await response.json();
-    return {
-      title: typeof payload?.title === "string" ? payload.title : undefined,
-      thumbnail_url:
-        typeof payload?.thumbnail_url === "string" ? payload.thumbnail_url : undefined,
-    };
   } catch {
     return null;
   }
@@ -107,13 +115,12 @@ export async function fetchEmbedMetadata(
   signal?: AbortSignal
 ): Promise<SharedMeta | null> {
   try {
-    const response = await fetchWithTimeout(
+    return await fetchWithTimeout(
       `https://open.spotify.com/embed/track/${encodeURIComponent(trackId)}`,
       RESOLVE_TIMEOUT_MS,
+      async (response) => (response.ok ? parseEmbedPage(await response.text()) : null),
       signal
     );
-    if (!response.ok) return null;
-    return parseEmbedPage(await response.text());
   } catch {
     return null;
   }

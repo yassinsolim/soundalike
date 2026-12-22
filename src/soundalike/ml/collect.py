@@ -74,12 +74,17 @@ class DatasetCollector:
         for genre_id, label in genres.items():
             got = 0
             progress(f"[{label}] gathering...")
-            for artist_id in self._genre_artists(genre_id, limit=max(40, per_genre // 2)):
+            try:
+                artist_ids = self._genre_artists(genre_id, limit=max(40, per_genre // 2))
+            except (requests.RequestException, RuntimeError) as exc:
+                progress(f"[{label}] skipped: {exc}")
+                continue
+            for artist_id in artist_ids:
                 if got >= per_genre:
                     break
                 try:
                     tracks = self.client.artist_top_tracks(artist_id, per_artist)
-                except requests.RequestException:
+                except (requests.RequestException, RuntimeError):
                     continue
                 for track in tracks:
                     if got >= per_genre:
