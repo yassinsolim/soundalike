@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .client import LastFmClient, SimilarTrack
+from .client import TRACK_NOT_FOUND, LastFmClient, LastFmError, SimilarTrack
 
 Seed = Tuple[str, Optional[str]]
 
@@ -46,7 +46,7 @@ class LastFmRecommender:
         """Return (suggestions, skipped_seeds).
 
         Seeds without an artist are skipped, since Last.fm similarity needs both
-        artist and track.
+        artist and track, and so are seeds Last.fm does not know.
         """
         scores: Dict[str, float] = defaultdict(float)
         hits: Dict[str, int] = defaultdict(int)
@@ -58,7 +58,14 @@ class LastFmRecommender:
             if not artist:
                 skipped.append((title, artist))
                 continue
-            for cand in self.client.similar_tracks(artist, title, limit=per_seed):
+            try:
+                similar = self.client.similar_tracks(artist, title, limit=per_seed)
+            except LastFmError as exc:
+                if exc.code != TRACK_NOT_FOUND:
+                    raise
+                skipped.append((title, artist))
+                continue
+            for cand in similar:
                 key = _key(cand.title, cand.artist)
                 if exclude_seeds and key in seed_keys:
                     continue

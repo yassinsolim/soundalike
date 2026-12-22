@@ -33,6 +33,13 @@ def _parse_weights(pairs: Optional[List[str]]) -> Dict[str, float]:
     return weights
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def _load_dataset(path: Optional[str]) -> Dataset:
     if path:
         return Dataset.from_csv(path)
@@ -226,23 +233,24 @@ def cmd_recommend(args: argparse.Namespace) -> int:
             recs, f"\nLast.fm recommendations from your '{args.source}' tracks:"
         )
         if skipped:
-            print(f"\n({len(skipped)} seed(s) skipped for missing artist info.)")
+            print(f"\n({len(skipped)} seed(s) skipped: no artist, or unknown to Last.fm.)")
     else:  # content engine over the bundled dataset
         dataset = _load_dataset(args.dataset)
         recommender = ContentBasedRecommender(_build_config(args)).fit(dataset)
-        recs, unmatched = recommender.recommend_for_profile(
-            seeds, n=args.num, exclude_known=True
-        )
+        try:
+            recs, unmatched = recommender.recommend_for_profile(
+                seeds, n=args.num, exclude_known=True
+            )
+        except LookupError:
+            print("None of your tracks are in the bundled dataset — "
+                  "use `--engine lastfm` for full coverage.")
+            return 1
         matched = len(seeds) - len(unmatched)
         _print_recommendations(
             recs,
             f"\nContent-based recommendations "
             f"({matched}/{len(seeds)} of your '{args.source}' tracks are in the dataset):",
         )
-        if matched == 0:
-            print("None of your tracks are in the bundled dataset — "
-                  "use `--engine lastfm` for full coverage.")
-            return 1
 
     if args.playlist:
         _create_playlist_from(client, args.playlist, recs)
@@ -263,6 +271,25 @@ def _parse_audio_weights(pairs: Optional[List[str]]) -> Dict[str, float]:
             raise SystemExit(
                 f"Unknown acoustic feature '{name}'. Valid: {', '.join(FEATURE_NAMES)}"
             )
+        try:
+            weights[name] = float(value)
+        except ValueError:
+            raise SystemExit(f"Invalid weight value in '{pair}'.")
+    return weights
+
+
+def _parse_vibe_weights(pairs: Optional[List[str]]) -> Dict[str, float]:
+    """The default vibe weights with any NAME=VALUE overrides applied."""
+    from .audio.vibe import DEFAULT_WEIGHTS, FEATURE_NAMES
+
+    weights = dict(DEFAULT_WEIGHTS)
+    for pair in pairs or []:
+        name, separator, value = pair.partition("=")
+        if not separator:
+            raise SystemExit(f"Invalid --weight '{pair}'. Use NAME=VALUE, e.g. band_sub=4.")
+        name = name.strip()
+        if name not in FEATURE_NAMES:
+            raise SystemExit(f"Unknown vibe feature '{name}'. Valid: {', '.join(FEATURE_NAMES)}")
         try:
             weights[name] = float(value)
         except ValueError:
@@ -390,8 +417,8 @@ def cmd_vibe_similar(args: argparse.Namespace) -> int:
     from tempfile import TemporaryDirectory
 
     from .audio import DeezerClient, VibeIndex, VibeRecommender, vibe_from_file
-    from .audio.vibe import DEFAULT_WEIGHTS, FEATURE_NAMES
 
+    weights = _parse_vibe_weights(args.weight)
     path = _vibe_index_path(args)
     if not path.exists():
         print(f"No vibe library found at {path}. Build one first:\n  soundalike vibe-build")
@@ -409,15 +436,6 @@ def cmd_vibe_similar(args: argparse.Namespace) -> int:
         dest = Path(tmp) / f"{track.id}.mp3"
         client.download_preview(track, dest)
         seed_feats = vibe_from_file(str(dest))
-
-    weights = dict(DEFAULT_WEIGHTS)
-    for pair in args.weight or []:
-        if "=" not in pair:
-            raise SystemExit(f"Invalid --weight '{pair}'. Use NAME=VALUE.")
-        name, value = pair.split("=", 1)
-        if name not in FEATURE_NAMES:
-            raise SystemExit(f"Unknown vibe feature '{name}'. Valid: {', '.join(FEATURE_NAMES)}")
-        weights[name] = float(value)
 
     rec = VibeRecommender(index, weights=weights)
     results = rec.recommend(
@@ -455,11 +473,13 @@ def cmd_deep_vibe_similar(args: argparse.Namespace) -> int:
     import numpy as np
 
     from .audio import DeezerClient, vibe_from_file
-    from .audio.vibe import DEFAULT_WEIGHTS, FEATURE_NAMES, VibeFeatures
+    from .audio.vibe import VibeFeatures
     from .ml.deepvibe import DeepVibeIndex, DeepVibeRecommender
     from .ml.encoder_infer import EncoderExtractor
     from .ml.index_store import ensure_pack
     from .ml.spectrogram import SpectrogramConfig, _fit_frames, load_audio, log_mel_full
+
+    weights = _parse_vibe_weights(args.weight)
 
     # Resolve the encoder + index. Explicit flags win; otherwise use the
     # bundled/cached/downloaded pack (downloads from the Release only if the
@@ -526,13 +546,6 @@ def cmd_deep_vibe_similar(args: argparse.Namespace) -> int:
         all_library_rows and len(sonic_list) == len(neural_list)
     ) else None
 
-    weights = dict(DEFAULT_WEIGHTS)
-    for pair in args.weight or []:
-        name, value = pair.split("=", 1)
-        if name not in FEATURE_NAMES:
-            raise SystemExit(f"Unknown vibe feature '{name}'.")
-        weights[name] = float(value)
-
     rec = DeepVibeRecommender(index, alpha=args.alpha, vibe_weights=weights)
     single_seed_artist = (
         seed_labels[0].split(" — ")[-1] if len(seed_labels) == 1 else None
@@ -593,7 +606,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add_common(sp: argparse.ArgumentParser, default_num: int = 10) -> None:
-        sp.add_argument("-n", "--num", type=int, default=default_num, help="Number of results.")
+        sp.add_argument("-n", "--num", type=_positive_int, default=default_num,
+                        help="Number of results.")
         sp.add_argument(
             "--metric", choices=["euclidean", "cosine"], default="euclidean",
             help="Similarity metric (default: euclidean).",
@@ -698,7 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="medium_term", help="Window for the 'top' source.",
     )
     p_asim.add_argument("--seed-limit", type=int, default=10, help="How many Spotify seeds.")
-    p_asim.add_argument("-n", "--num", type=int, default=20, help="Number of results.")
+    p_asim.add_argument("-n", "--num", type=_positive_int, default=20, help="Number of results.")
     p_asim.add_argument(
         "--per-artist", type=int, default=25, help="Candidate tracks per artist.",
     )
@@ -719,7 +733,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_learned.add_argument("--artist", help="Seed artist, to disambiguate.")
     p_learned.add_argument("--model-dir", default="ml_data/model_fma",
                            help="Directory holding encoder.pt + embeddings.npz.")
-    p_learned.add_argument("-n", "--num", type=int, default=15, help="Number of results.")
+    p_learned.add_argument("-n", "--num", type=_positive_int, default=15,
+                           help="Number of results.")
     p_learned.set_defaults(func=cmd_learned_similar)
 
     p_vbuild = sub.add_parser(
@@ -739,7 +754,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vsim.add_argument("--title", required=True, help="Seed song title.")
     p_vsim.add_argument("--artist", help="Seed artist, to disambiguate.")
     p_vsim.add_argument("--index", help="Path to the vibe library.")
-    p_vsim.add_argument("-n", "--num", type=int, default=15, help="Number of results.")
+    p_vsim.add_argument("-n", "--num", type=_positive_int, default=15, help="Number of results.")
     p_vsim.add_argument("--exclude-artist", action="store_true", help="Exclude the seed's artist.")
     p_vsim.add_argument(
         "--weight", action="append", metavar="NAME=VALUE",
@@ -767,7 +782,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="0=pure relevance, ~0.3=avoid near-identical picks (MMR).")
     p_dv.add_argument("--max-per-artist", type=int, default=0,
                       help="Cap how many songs one artist can contribute (0=no cap).")
-    p_dv.add_argument("-n", "--num", type=int, default=15, help="Number of results.")
+    p_dv.add_argument("-n", "--num", type=_positive_int, default=15, help="Number of results.")
     p_dv.add_argument("--exclude-artist", action="store_true", help="Exclude the seed's artist.")
     p_dv.add_argument("--weight", action="append", metavar="NAME=VALUE",
                       help="Override a vibe-feature weight (repeatable).")
@@ -813,7 +828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (RuntimeError, FileNotFoundError, ValueError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:  # OSError covers requests' errors
         print(f"Error: {exc}")
         return 2
 

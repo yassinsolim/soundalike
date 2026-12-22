@@ -8,6 +8,8 @@ source produces (title, artist) pairs can feed the recommender.
 
 from __future__ import annotations
 
+import codecs
+import io
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -44,14 +46,28 @@ def parse_seed_string(text: str) -> List[Seed]:
     return seeds
 
 
+def _read_text(path: Path) -> str:
+    """Decode UTF-8 (with or without BOM) or BOM-marked UTF-16.
+
+    Windows editors, Excel and PowerShell's ``>`` write both BOM variants.
+    """
+    data = path.read_bytes()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16")
+    return data.decode("utf-8-sig")
+
+
 def read_seed_file(path: str | Path) -> List[Seed]:
     """Read seeds from a .csv (title/artist columns) or a plain text file."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Seed file not found: {path}")
 
+    text = _read_text(path)
     if path.suffix.lower() == ".csv":
-        frame = pd.read_csv(path)
+        # Keep cells as text: pandas would otherwise read songs called "None" or
+        # "NA" as missing, and a blank artist as the string "nan".
+        frame = pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False)
         cols = {c.lower(): c for c in frame.columns}
         title_col = cols.get("title") or cols.get("track") or cols.get("name")
         if title_col is None:
@@ -60,10 +76,10 @@ def read_seed_file(path: str | Path) -> List[Seed]:
         seeds: List[Seed] = []
         for _, row in frame.iterrows():
             title = str(row[title_col]).strip()
-            if not title or title.lower() == "nan":
+            if not title:
                 continue
             artist = str(row[artist_col]).strip() if artist_col else None
             seeds.append((title, artist or None))
         return seeds
 
-    return parse_seed_string(path.read_text(encoding="utf-8"))
+    return parse_seed_string(text)
