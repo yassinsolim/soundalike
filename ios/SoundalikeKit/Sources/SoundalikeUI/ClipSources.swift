@@ -223,6 +223,10 @@ struct FileSource: View {
             }
         }
         .onDisappear { close() }
+        .onChange(of: span) { _, _ in
+            // What plays must be what is shown.
+            if player.isActive(Self.playerID) { player.stop() }
+        }
     }
 
     private func open(_ url: URL) {
