@@ -176,12 +176,12 @@ export function createDiskStorage(
     );
     const handle = await open(temporary, "wx", 0o600);
     try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    try {
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       if (options.allowOverwrite === true) {
         await rename(temporary, file);
       } else {
@@ -297,7 +297,14 @@ export function createDiskStorage(
     const page = remaining.slice(0, limit);
     const blobs = [];
     for (const item of page) {
-      const metadata = await lstat(item.absolute);
+      let metadata;
+      try {
+        metadata = await lstat(item.absolute);
+      } catch (error) {
+        // Deleted since the walk, for example by another worker's cleanup.
+        if (missing(error)) continue;
+        throw error;
+      }
       blobs.push({
         pathname: item.pathname,
         size: metadata.size,
