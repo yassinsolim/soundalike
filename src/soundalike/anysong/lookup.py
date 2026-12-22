@@ -26,6 +26,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
+from .deezer import version_words
+
 Key = Callable[[str, str], tuple[str, str]]  # ``api._lookup_key``
 
 # The language a title or name in another script is most likely written in, as Deezer's Accept-Language wants it.
@@ -43,6 +45,11 @@ _SCRIPTS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
 )
 _ARTIST_SPLIT = re.compile(r",|&|\s(?:x|feat\.?|ft\.?|featuring|and|with)\s")
 _BRACKETED = re.compile(r"[\(\[]([^\)\]]*)[\)\]]")
+# A bracketed part that is a credit or a release tag; ``version_words`` knows the versions ("Live", "Remix").
+_TAG = re.compile(
+    r"^\s*(?:feat|ft|featuring|prod|produced|\d{4})\b|^\s*from\s+[\"'\u201c\u2018]|"
+    r"\b(?:ver|inst|demo|remaster(?:ed)?|tv|(?:short|full) size|deluxe|bonus track|explicit|mono|stereo|"
+    r"soundtrack|ost|edition|anniversary|intro|outro|interlude)\b", re.I)
 _ARABIC = re.compile(r"[\u0600-\u06ff]")
 _ARABIC_MARKS = re.compile(r"[\u064b-\u065f\u0670\u0640]")  # vowel marks, the hamza and madda marks, the tatweel
 _ARABIC_FOLDS = str.maketrans({"\u0671": "\u0627", "\u0649": "\u064a", "\u0629": "\u0647"})
@@ -93,7 +100,7 @@ def title_forms(title: str, key: Key) -> frozenset[str]:
     forms = {loose(core)} if core else set()
     for part in _BRACKETED.findall(title):
         name = key("", part)[1]
-        if name and script(name) != script(core):
+        if name and script(name) != script(core) and not _TAG.search(part) and not version_words(part):
             forms.add(loose(name))
     return frozenset(forms)
 
@@ -151,9 +158,10 @@ def artist_evidence(artist: str, candidate: Candidate, artist_ids: Iterable[int]
     for artist_id, name in candidate.contributors or ():
         if artist_id in ids or wanted & credit_names(name, key):
             return "credit"
-    spelled = [_spelling(part) for part in _ARTIST_SPLIT.split(artist)]
+    # Split case-folded, as ``credit_names`` does: the separators are lowercase ("P!nk Feat. Nate Ruess").
+    spelled = [_spelling(part) for part in _ARTIST_SPLIT.split(unicodedata.normalize("NFKC", artist).casefold())]
     for name, _ in candidate.namings:
-        for credit in _ARTIST_SPLIT.split(name):
+        for credit in _ARTIST_SPLIT.split(unicodedata.normalize("NFKC", name).casefold()):
             for want in spelled:
                 credit_spelled = _spelling(credit)
                 if min(len(want), len(credit_spelled)) >= ARTIST_CLOSE_MIN \
