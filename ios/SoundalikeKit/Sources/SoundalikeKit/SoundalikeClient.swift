@@ -119,10 +119,14 @@ public struct SoundalikeClient: Sendable {
         return response.statusCode == 200 ? Self.parseSongPartLimits(data) : nil
     }
 
-    /// `{"ok": true, "duration": 213, "min_s": 10, "max_s": 30}`; nil for a song shorter than 20 s.
+    /// The longest song the part service cuts from: it takes `start` and `end` up to 1,200 s (`MAX_TRACK_SECONDS`).
+    static let longestSong: Double = 1200
+
+    /// `{"ok": true, "duration": 213, "min_s": 10, "max_s": 30}`; nil for a song shorter than 20 s or longer than
+    /// the service cuts from, which then opens on the preview.
     static func parseSongPartLimits(_ data: Data) -> SongPartLimits? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["ok"] as? Bool == true,
-              let duration = double(object["duration"]), duration >= 20
+              let duration = double(object["duration"]), duration >= 20, duration <= longestSong
         else { return nil }
         let shortest = max(double(object["min_s"]) ?? 10, 1)
         let longest = min(double(object["max_s"]) ?? 30, duration)

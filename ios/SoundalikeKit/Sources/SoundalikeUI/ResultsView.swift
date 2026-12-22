@@ -185,7 +185,10 @@ public struct ResultsView: View {
         .animation(.spring(duration: 0.3), value: toast)
         .onDisappear { player.stop() }
         .onChange(of: player.failure) { _, failure in
-            if let failure { show(failure); player.failure = nil }
+            // Its own rows' previews; Match a part's sheets show theirs.
+            guard let failure, case .loaded(let results) = state, results.matches.contains(where: { $0.id == failure.id }) else { return }
+            show(failure.message)
+            player.failure = nil
         }
     }
 
@@ -203,7 +206,10 @@ public struct ResultsView: View {
         if target == .appleMusic, actions.playAll != nil || actions.saveAsPlaylist != nil {
             HStack {
                 if let playAll = actions.playAll {
-                    Button { run("Playing in Apple Music") { try await playAll(matches) } } label: {
+                    Button {
+                        player.stop()
+                        run("Playing in Apple Music") { try await playAll(matches) }
+                    } label: {
                         Label("Play all", systemImage: "play.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)

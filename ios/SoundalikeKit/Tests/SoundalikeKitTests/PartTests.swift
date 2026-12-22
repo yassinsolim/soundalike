@@ -112,6 +112,16 @@ private func fixture(_ name: String) throws -> Data {
         #expect(PartTimeline.song(SongPartLimits(duration: 213, maxSeconds: 20)).lengths == [10, 15, 20])
     }
 
+    @Test func aShortSongTakesPartsUpToItsWholeLength() throws {
+        // 24 s: the part service takes up to 24 s, though the longest button is 20 s.
+        let limits = try #require(SoundalikeClient.parseSongPartLimits(Data(#"{"ok": true, "duration": 24, "min_s": 10, "max_s": 30}"#.utf8)))
+        let song = PartTimeline.song(limits)
+        #expect(song.lengths == [10, 15, 20])
+        #expect(song.typed("0-24", keeping: PartSpan(start: 5, end: 20)) == PartSpan(start: 0, end: 24))
+        #expect(song.fit(PartSpan(start: 0, end: 30)) == PartSpan(start: 0, end: 24))
+        #expect(song.typingHint == "Type 10 to 24 seconds between 0:00 and 0:24, like 0:05–0:20.")
+    }
+
     @Test func anExactPartCanBeTyped() {
         let song = PartTimeline.song(SongPartLimits(duration: 213))
         let current = PartSpan(start: 65, end: 80)
@@ -330,6 +340,8 @@ final class StubProtocol: URLProtocol {
         #expect(await client.songPartLimits(deezerID: 3400077541) == SongPartLimits(duration: 213, minSeconds: 10, maxSeconds: 30))
         let request = try #require(partRequests.first)
         #expect(query(request) == ["id": "3400077541", "info": "1"])
+        // The longest song the service cuts from.
+        #expect(SoundalikeClient.parseSongPartLimits(Data(#"{"ok": true, "duration": 1200, "min_s": 10, "max_s": 30}"#.utf8))?.duration == 1200)
     }
 
     @Test func withoutTheSongsLengthThePickerTakesThePreview() async {
@@ -337,6 +349,8 @@ final class StubProtocol: URLProtocol {
         let answers = [
             (404, #"{"ok": false, "error": "the song's length is unknown"}"#), (200, #"{"ok": false}"#),
             (200, #"{"ok": true, "duration": 12, "min_s": 10, "max_s": 30}"#), (502, ""),
+            // Longer than the 1,200 s the service cuts from.
+            (200, #"{"ok": true, "duration": 1500, "min_s": 10, "max_s": 30}"#),
         ]
         for (status, body) in answers {
             StubProtocol.handler = { _ in (status, [:], Data(body.utf8)) }

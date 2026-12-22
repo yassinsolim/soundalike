@@ -126,7 +126,10 @@ struct PartTimeline: Equatable {
     let kind: Kind
     /// Seconds on the bar.
     let total: Double
-    /// The lengths offered, shortest first, on the 5-second grid.
+    /// The shortest and longest part the server takes here, for typed parts, the hint and dragged edges.
+    let shortest: Double
+    let longest: Double
+    /// The lengths offered as buttons, shortest first, on the 5-second grid within those.
     let lengths: [Double]
     /// Where the bar starts in the song when its times are song times; nil shows preview times.
     let offset: Double?
@@ -135,19 +138,24 @@ struct PartTimeline: Equatable {
 
     /// 10 to 30 seconds of the whole song (within what the part service takes), times from 0:00.
     static func song(_ song: SongPartLimits) -> PartTimeline {
-        let lengths = stride(from: 10.0, through: 30, by: step).filter { $0 >= song.minSeconds && $0 <= song.maxSeconds }
-        return PartTimeline(kind: .song, total: song.duration, lengths: lengths.isEmpty ? [song.minSeconds] : lengths, offset: 0)
+        let longest = min(song.maxSeconds, song.duration)
+        let lengths = stride(from: 10.0, through: 30, by: step).filter { $0 >= song.minSeconds && $0 <= longest }
+        return PartTimeline(
+            kind: .song, total: song.duration, shortest: song.minSeconds, longest: longest,
+            lengths: lengths.isEmpty ? [song.minSeconds] : lengths, offset: 0
+        )
     }
 
     /// 10 to 20 seconds of the preview (within `query.parts`), in song times only when the server says where the
     /// preview starts: the song's length isn't known here, so the usual 0:48 is never assumed.
     static func preview(_ limits: PartLimits) -> PartTimeline {
-        let lengths = [10.0, 15, 20].filter { $0 >= limits.minSeconds && $0 <= min(limits.maxSeconds, limits.previewSeconds) }
-        return PartTimeline(kind: .preview, total: limits.previewSeconds, lengths: lengths.isEmpty ? [limits.minSeconds] : lengths, offset: limits.songOffset)
+        let longest = min(limits.maxSeconds, limits.previewSeconds, 20)
+        let lengths = [10.0, 15, 20].filter { $0 >= limits.minSeconds && $0 <= longest }
+        return PartTimeline(
+            kind: .preview, total: limits.previewSeconds, shortest: limits.minSeconds, longest: longest,
+            lengths: lengths.isEmpty ? [limits.minSeconds] : lengths, offset: limits.songOffset
+        )
     }
-
-    var shortest: Double { lengths.first ?? 10 }
-    var longest: Double { min(lengths.last ?? 30, total) }
 
     /// A second of the bar as shown: m:ss of the song, or of the preview.
     func label(_ seconds: Double) -> String { timeLabel(seconds + (offset ?? 0)) }
@@ -172,14 +180,14 @@ struct PartTimeline: Equatable {
         }
     }
 
-    /// The nearest span the bar takes: on the grid, of an offered length, inside the bar.
+    /// The nearest span the bar takes: on the grid, between the shortest and longest part, inside the bar.
     func fit(_ span: PartSpan) -> PartSpan {
         let length = min(max(snap(span.length), shortest), longest)
         let start = min(max(snap(span.start), 0), max(total - length, 0))
         return PartSpan(start: start, end: start + length)
     }
 
-    /// Inside the bar, and no shorter or longer than the lengths offered.
+    /// Inside the bar, and between the shortest and longest part.
     func accepts(_ span: PartSpan) -> Bool {
         span.start >= 0 && span.end <= total + 0.001 && span.length >= shortest - 0.001 && span.length <= longest + 0.001
     }
@@ -280,11 +288,19 @@ struct PartPanel: View {
                     }
                 }
                 .padding()
+                // The part being matched stays the one shown.
+                .disabled(working != nil)
                 .onChange(of: span) { _, span in
                     // What plays must be what is shown.
                     if player.isActive(Self.playerID) { player.stop() }
-                    if !typing, let timeline { exact = timeline.text(span) }
+                    if let timeline { exact = timeline.text(span) }
                     exactRefused = false
+                }
+                .onChange(of: player.failure) { _, failed in
+                    // Shown here: the results' toast is behind this sheet.
+                    guard let failed, failed.id == Self.playerID else { return }
+                    failure = failed.message
+                    player.failure = nil
                 }
             }
             .navigationTitle("Match a part")
@@ -322,7 +338,8 @@ struct PartPanel: View {
         let playing = player.isActive(Self.playerID)
         let example = timeline.text(timeline.initial(nil))
         SpanBar(
-            total: timeline.total, span: $span, step: PartTimeline.step, lengths: timeline.lengths, label: timeline.label,
+            total: timeline.total, span: $span, step: PartTimeline.step, lengths: timeline.lengths,
+            shortest: timeline.shortest, longest: timeline.longest, label: timeline.label,
             title: timeline.kind == .song ? "Part of the whole song to match" : "Part of the preview to match",
             playhead: timeline.kind == .preview && playing ? player.position : nil
         )
@@ -354,7 +371,7 @@ struct PartPanel: View {
             Spacer()
             Button("Apply") { apply(timeline) }
                 .buttonStyle(.borderedProminent)
-                .disabled(working != nil || span == matched(timeline))
+                .disabled(span == matched(timeline) && exact == timeline.text(span))
         }
         if timeline.kind == .song, results.unverified, results.songPart != nil {
             Text("The part on screen was cut from a recording Soundalike couldn't check against the preview, so it may sit a little earlier or later than you picked.")
@@ -391,15 +408,18 @@ struct PartPanel: View {
         exactRefused = false
     }
 
-    private func setExact(_ timeline: PartTimeline) {
+    /// Takes the Exact part field's text as the part; nil, with the hint shown, when the bar doesn't take it.
+    @discardableResult
+    private func setExact(_ timeline: PartTimeline) -> PartSpan? {
         guard let typed = timeline.typed(exact, keeping: span) else {
             exactRefused = true
-            return
+            return nil
         }
         typing = false
         span = typed
         exact = timeline.text(typed)
         exactRefused = false
+        return typed
     }
 
     private func togglePart() {
@@ -407,15 +427,17 @@ struct PartPanel: View {
             player.stop()
         } else {
             let span = span
+            failure = nil
             Task { await player.play(id: Self.playerID, url: nil, deezerID: results.seed.deezerID, span: span.start...span.end) }
         }
     }
 
     private func apply(_ timeline: PartTimeline) {
+        // A part typed but not set yet is the one meant; text the bar doesn't take shows the hint and applies nothing.
+        guard let span = exact == timeline.text(self.span) ? self.span : setExact(timeline), span != matched(timeline) else { return }
         player.stop()
         typing = false
         failure = nil
-        let span = span
         working = Task {
             do {
                 try await actions.match(timeline.kind == .song ? .song(span) : .preview(span))
@@ -437,13 +459,16 @@ struct PartPanel: View {
 }
 
 /// A bar of the song, the preview or a file with the part on it: drag the part, drag an edge, or tap elsewhere to
-/// move it there. The part stays on a grid of `step` seconds and is one of `lengths` long, or in between when an
-/// edge is dragged; −5 s and +5 s move it by exactly 5 seconds.
+/// move it there. The part stays on a grid of `step` seconds and is one of `lengths` long, or in between (from
+/// `shortest` to `longest`) when an edge is dragged; −5 s and +5 s move it by exactly 5 seconds.
 struct SpanBar: View {
     let total: Double
     @Binding var span: PartSpan
     let step: Double
     let lengths: [Double]
+    /// The shortest and longest part a dragged edge makes; the shortest and longest of `lengths` when nil.
+    var shortest: Double? = nil
+    var longest: Double? = nil
     let label: (Double) -> String
     /// What the bar is, for VoiceOver.
     let title: String
@@ -453,8 +478,8 @@ struct SpanBar: View {
 
     enum Mode { case move, start, end, place }
 
-    private var minLength: Double { lengths.min() ?? 10 }
-    private var maxLength: Double { min(lengths.max() ?? 20, total) }
+    private var minLength: Double { shortest ?? lengths.min() ?? 10 }
+    private var maxLength: Double { min(longest ?? lengths.max() ?? 20, total) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -530,9 +555,9 @@ struct SpanBar: View {
             origin = span
             let at = value.startLocation.x
             let startX = x(span.start, width), endX = x(span.end, width), middle = (startX + endX) / 2
-            // An edge takes at most a third of the part, so a narrow part (15 s of a long song) keeps a middle to
+            // An edge takes at most a third of the part, so a narrow part (10 s of a long song) keeps a middle to
             // move it by.
-            let reach = min(22, max((endX - startX) / 3, 6))
+            let reach = min(22, (endX - startX) / 3)
             if abs(at - startX) <= reach, at <= middle { mode = .start }
             else if abs(at - endX) <= reach, at >= middle { mode = .end }
             else if at > startX, at < endX { mode = .move }

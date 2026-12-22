@@ -204,6 +204,7 @@ struct FileSource: View {
                         if playing {
                             player.stop()
                         } else {
+                            failure = nil
                             Task { await player.play(id: Self.playerID, url: file, deezerID: nil, span: span.start...span.end) }
                         }
                     }
@@ -226,6 +227,12 @@ struct FileSource: View {
         .onChange(of: span) { _, _ in
             // What plays must be what is shown.
             if player.isActive(Self.playerID) { player.stop() }
+        }
+        .onChange(of: player.failure) { _, failed in
+            // Shown here: the results' toast is behind this sheet.
+            guard let failed, failed.id == Self.playerID else { return }
+            failure = failed.message
+            player.failure = nil
         }
     }
 

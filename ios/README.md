@@ -76,28 +76,30 @@ source, like the website, Android and the Spotify extension:
   `GET /api/anysong/part?id=<the seed's Deezer id>&info=1` (`{"ok": true, "duration": 213, "min_s": 10,
   "max_s": 30}`, `SoundalikeClient.songPartLimits`), which also starts the server finding the song's recording.
   "Loading the song's length…" shows meanwhile. The bar is then the whole song (0:00 to its length) with a part of
-  10, 15, 20, 25 or 30 seconds (within `min_s`–`max_s`), first 15 s a third of the way in, or the part the lists
-  are for. Drag the part, drag an edge, tap elsewhere to move it there (5-second grid), use −5 s / +5 s (exactly
-  5 s), the length buttons, or type the part in the **Exact part** field ("1:40–2:05", "100-125" or a start such
-  as "1:40", kept to whole seconds). **Apply** asks `GET /api/anysong/part?id=<id>&start=<s>&end=<s>&k=20&lang=same`
+  `min_s` to `max_s` seconds (no longer than the song; buttons for 10, 15, 20, 25 and 30 s), first 15 s a third of
+  the way in, or the part the lists are for. Drag the part, drag an edge, tap elsewhere to move it there (5-second
+  grid), use −5 s / +5 s (exactly 5 s), the length buttons, or type the part in the **Exact part** field
+  ("1:40–2:05", "100-125" or a start such as "1:40", kept to whole seconds; Apply takes what is typed there too).
+  **Apply** asks `GET /api/anysong/part?id=<id>&start=<s>&end=<s>&k=20&lang=same`
   (`SoundalikeClient.songPart`, 60 s timeout; a 503 is asked twice more after 1.5 s and 3 s; 404 is "no
   recording", 429 "too many requests"). The chip reads "Matching 1:40–2:05 of the song", with " · unverified
   recording" when the answer's `fetch.verified` is false. There is no **Play this part** here: the phone has only
   the preview's audio.
 - **The preview only as the fallback.** When the song has no Deezer id, when `?info=1` fails (any status other
-  than 200 with `ok` and a length of 20 s or more, or no answer), or when a part of the whole song came back 404
-  (no recording of the song; remembered for that song, so the picker doesn't offer it again), the same picker
-  is the 30-second preview and says why: 10, 15 or 20 seconds (clamped to `parts.min_s`–`max_s`), the same
-  controls, and **Play this part**, which plays just the span from the seed's preview (`/api/preview`). Apply
-  reloads the lists with `part=<start>-<end>`. Times are song times only when the answer has `song_offset_s`
-  (with a note that previews usually, not always, sit there), else preview times ("of the preview"); the app
-  never assumes 0:48. An answer to `part=` without `query.part` is for the whole preview (the server ignored the
-  part), so no chip shows; a 400 or 404 to `part=` is asked once more without it (`SoundalikeClient.mobile`).
+  than 200 with `ok` and a length of 20 s to 20 minutes, the longest the service cuts from, or no answer), or when
+  a part of the whole song came back 404 (no recording of the song; remembered for that song, so the picker doesn't
+  offer it again), the same picker is the 30-second preview and says why: 10, 15 or 20 seconds (clamped to
+  `parts.min_s`–`max_s`), the same controls, and **Play this part**, which plays just the span from the seed's
+  preview (`/api/preview`). Apply reloads the lists with `part=<start>-<end>`. Times are song times only when the
+  answer has `song_offset_s` (with a note that previews usually, not always, sit there), else preview times ("of
+  the preview"); the app never assumes 0:48. An answer to `part=` without `query.part` is for the whole preview
+  (the server ignored the part), so no chip shows; a 400 or 404 to `part=` is asked once more without it
+  (`SoundalikeClient.mobile`).
 - **Whole preview** on the chip goes back to the whole preview's lists. While a part is matched the lists on screen
-  stay, the picker shows its progress and **Cancel**, and a failure is shown in the picker. A newer request, or
-  another song, cancels the one in flight, so an older answer never replaces newer lists or their chip
-  (`ResultsModel.match`). Lists for a part keep the song's own `query.parts`, so the control stays as the song's
-  answer made it. Each new song starts from its whole preview.
+  stay, the picker is locked and shows its progress and **Cancel**, and a failure, including one of **Play this
+  part**, is shown in the picker. A newer request, or another song, cancels the one in flight, so an older answer
+  never replaces newer lists or their chip (`ResultsModel.match`). Lists for a part keep the song's own
+  `query.parts`, so the control stays as the song's answer made it. Each new song starts from its whole preview.
 - **Your own audio (app only).** Only when the answer also has `query.parts.excerpt` (an engine with
   `--excerpts`), "Your own audio" next to "Match a part" (a menu, not a source of the picker) offers **Listen to
   this part** and **From a file**, each in its own sheet. Both send a WAV to `POST /api/anysong/excerpt?id=<the

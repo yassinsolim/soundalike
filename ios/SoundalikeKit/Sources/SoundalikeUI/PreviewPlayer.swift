@@ -18,13 +18,19 @@ public final class PreviewPlayer: ObservableObject {
     @Published public private(set) var progress: Double = 0
     /// Seconds into the preview or file.
     @Published public private(set) var position: Double = 0
-    /// Why the last preview couldn't play, fit to show.
-    @Published public var failure: String?
+    /// Why the last play couldn't happen, and which play it was (`play(id:…)`), so the screen that started it shows it.
+    @Published public var failure: Failure?
+
+    public struct Failure: Equatable, Sendable {
+        public let id: String
+        public let message: String
+    }
 
     private let client: SoundalikeClient
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
     private var request: Request?
     /// Set from the moment a preview starts until the audio session is given back.
@@ -92,15 +98,20 @@ public final class PreviewPlayer: ObservableObject {
         if let span = request.span { item.forwardPlaybackEndTime = CMTime(seconds: span.upperBound, preferredTimescale: 600) }
         let player = AVPlayer(playerItem: item)
         self.player = player
+        let itemID = ObjectIdentifier(item)
         statusObserver = item.observe(\.status) { [weak self] item, _ in
             guard item.status == .failed else { return }
-            Task { @MainActor in self?.retry(token) }
+            Task { @MainActor in self?.retry(token, itemID) }
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in
             MainActor.assumeIsolated { self?.tick(token, time.seconds) }
         }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { if self?.request?.token == token { self?.stop() } }
+        }
+        // A failure once playing is reported here rather than through `status`.
+        failObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.retry(token, itemID) }
         }
         if let span = request.span, span.lowerBound > 0 {
             player.seek(to: CMTime(seconds: span.lowerBound, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -123,9 +134,10 @@ public final class PreviewPlayer: ObservableObject {
     }
 
     /// The address expired (Deezer answers 403): get a new one once. The audio session stays held meanwhile;
-    /// `stop()` or a failure gives it back.
-    private func retry(_ token: UUID) {
-        guard var request, request.token == token else { return }
+    /// `stop()` or a failure gives it back. Only the item playing now counts, so its status and its
+    /// failed-to-play notice reporting one failure, or a callback of an earlier item, don't count twice.
+    private func retry(_ token: UUID, _ item: ObjectIdentifier) {
+        guard var request, request.token == token, player?.currentItem.map({ ObjectIdentifier($0) }) == item else { return }
         guard !request.refreshed, let deezerID = request.deezerID else {
             fail(token, "The preview didn't play. Try again in a moment.")
             return
@@ -143,9 +155,9 @@ public final class PreviewPlayer: ObservableObject {
     }
 
     private func fail(_ token: UUID, _ message: String) {
-        guard request?.token == token else { return }
+        guard let request, request.token == token else { return }
         stop()
-        failure = message
+        failure = Failure(id: request.id, message: message)
     }
 
     /// Stops what plays and forgets it, keeping the audio session for what plays next.
@@ -170,9 +182,11 @@ public final class PreviewPlayer: ObservableObject {
         player?.pause()
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
         statusObserver?.invalidate()
         timeObserver = nil
         endObserver = nil
+        failObserver = nil
         statusObserver = nil
         player = nil
     }
