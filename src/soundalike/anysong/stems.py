@@ -711,15 +711,24 @@ class StemStore:
         return None, None
 
     def put(self, track_id: int, row: dict[str, np.ndarray]) -> None:
+        """Keep a dissection in memory and on disk. The disk copy is only a cache: when it cannot be written (a full
+        or read-only disk), the row is still served from memory."""
         track_id = int(track_id)
         row = {name: np.asarray(row[name], dtype) for name, (_, dtype) in COLUMNS.items()}
         self._remember(track_id, row)
-        if self.cache_dir is not None:
-            path = self._path(track_id)
+        if self.cache_dir is None:
+            return
+        path = self._path(track_id)
+        tmp = path.with_name(f".{track_id}.{threading.get_ident()}.tmp.npz")
+        try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f".{track_id}.{threading.get_ident()}.tmp.npz")
-            np.savez(tmp, version=np.int32(VERSION), **row)
-            os.replace(tmp, path)
+            try:
+                np.savez(tmp, version=np.int32(VERSION), **row)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"stem cache write failed for {track_id}: {exc}", flush=True)
 
 
 def pack(shards: Iterable[str | Path], out: str | Path, mu: np.ndarray | None = None,

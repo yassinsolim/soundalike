@@ -80,7 +80,9 @@ _DISTINCT = re.compile(r"remix|\brmx\b|bootleg|\bflip\b|\bvip\b|rework|\bmix\b",
 _SAME_RECORDING = re.compile(
     r"\blive\b|\bvivo\b|\bedit\b|\bversion\b|\bremaster|\bexplicit\b|\bclean\b|\bmono\b|\bstereo\b|\bbonus\b|"
     r"\bdemo\b|\bacoustic\b|\bunplugged\b|\bsessions?\b|\bfrom\b|\bprod\b", re.I)
-_WORK_NUMBER = re.compile(r"\b(?:op|bwv|kv|rv|hob|woo|hwv|sz)\.?\s*[ivx\d]|\b[kd]\.\s*\d", re.I)
+# Letters count as a Roman numeral only as a whole word after "Hob." or "Op.": "Opium" and "Woo Ice" are songs.
+_WORK_NUMBER = re.compile(
+    r"\b(?:op|bwv|kv|rv|hob|woo|hwv|sz)\.?\s*\d|\b(?:hob(?:\.\s*|\s+)|op\.\s*)[ivx]+[a-h]?\b|\b[kd]\.\s*\d", re.I)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS artists (
