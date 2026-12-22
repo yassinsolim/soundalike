@@ -292,6 +292,13 @@ def _lookup_key(artist: str, title: str) -> tuple[str, str]:
 
 
 @lru_cache(maxsize=1 << 16)
+def _list_key(artist: str, title: str) -> tuple[str, str]:
+    """``song_key`` for the rows of the lists (``AnySong._view``), remembered: every answer, a cached one too, reads
+    the keys of more than a thousand rows."""
+    return song_key(artist, title)
+
+
+@lru_cache(maxsize=1 << 16)
 def _own_key(artist: str, title: str) -> tuple[str, str]:
     """``_lookup_key`` for the own-song check of the lists (``AnySong._view``), remembered: a song sits in several
     of a seed's lists and in many seeds' lists, and folding its names is most of that check's cost (4 µs a row)."""
@@ -1821,7 +1828,7 @@ class AnySong:
                 artist, title = self.meta.get(tid, (None, None))
                 key: Hashable = ("id", tid)
                 if dedupe and title is not None:
-                    key = song_key(artist, title)
+                    key = _list_key(artist, title)
                     if key == qkey or key in order:
                         continue
                     if qown is not None and not (qplain and artist.isascii() and title.isascii()) \

@@ -160,6 +160,7 @@ def test_language_decision_and_table_lookup(tmp_path):
              meta=np.asarray("{}"))
     table = LanguageTable.load(path, artist_names={1: "Artist A", 7: "Artist A", 9: "Artist B"})
     assert table.languages([1, 7, 9, 100]) == ["en", "en", "fr", "unknown"]
+    assert [table.language(tid) for tid in (0, 1, 5, 7, 9, 100)] == ["unknown", "en", "unknown", "en", "fr", "unknown"]
     assert table.artist_language("artist a") == "en"
     assert table.artist_language("Artist B") == "unknown"
     assert table.labelled(9) and not table.labelled(100)
