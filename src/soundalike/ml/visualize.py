@@ -79,7 +79,9 @@ def results_figure(model_dir: Path, out_path: Optional[Path] = None, seed: int =
     ax1 = fig.add_subplot(1, 3, 1)
     if history:
         ep = [h["epoch"] for h in history]
-        ax1.plot(ep, [h["loss"] for h in history], "o-", color="tab:red", label="contrastive loss")
+        # train_vibe logs the contrastive loss as "contrast", next to its vibe loss.
+        ax1.plot(ep, [h["loss"] if "loss" in h else h["contrast"] for h in history],
+                 "o-", color="tab:red", label="contrastive loss")
         ax1.set_xlabel("epoch"); ax1.set_ylabel("loss", color="tab:red")
         ax2 = ax1.twinx()
         ax2.plot(ep, [h["knn_accuracy"] for h in history], "s-", color="tab:blue",
