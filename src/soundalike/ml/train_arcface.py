@@ -70,6 +70,7 @@ def train_arcface(
     tmean, tstd = targets.mean(0), targets.std(0) + 1e-6
     targets = ((targets - tmean) / tstd).astype(np.float32)
 
+    torch.manual_seed(seed)  # model init and the torch draws in _gpu_augment
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(X))
     val_idx = perm[: len(X) // 10]
@@ -129,8 +130,13 @@ def train_arcface(
     if eligible < p_artists:
         p_artists = max(2, eligible)
     steps = sum(1 for _ in _pk_batches(labels[train_idx], p_artists, k_songs, 0))
-    total = epochs * max(1, steps)
-    warmup = max(1, steps)
+    if steps == 0:
+        raise ValueError(
+            f"Not enough artists with >=2 songs to form a PK batch "
+            f"(need >= {p_artists}, have {eligible})."
+        )
+    total = epochs * steps
+    warmup = steps
     aug_rng = np.random.default_rng(seed)
 
     def lr_at(step):

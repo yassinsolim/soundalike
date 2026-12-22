@@ -104,12 +104,12 @@ def augment(spec: np.ndarray, rng: Optional[np.random.Generator] = None) -> np.n
     # Frequency masking.
     if rng.random() < 0.8:
         f = int(rng.integers(1, max(2, n_mels // 8)))
-        f0 = int(rng.integers(0, n_mels - f))
+        f0 = int(rng.integers(0, n_mels - f + 1))
         out[f0 : f0 + f, :] = fill
     # Time masking.
     if rng.random() < 0.8:
         t = int(rng.integers(1, max(2, frames // 8)))
-        t0 = int(rng.integers(0, frames - t))
+        t0 = int(rng.integers(0, frames - t + 1))
         out[:, t0 : t0 + t] = fill
     # Small gain jitter.
     out = out * float(rng.uniform(0.9, 1.1))
