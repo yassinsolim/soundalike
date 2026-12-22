@@ -84,8 +84,10 @@ def grow(
         if not aid:
             continue
         artist_ids.add(aid)
-        for rid in client.related_artists(aid, related_per_seed):
-            artist_ids.add(int(rid))
+        try:
+            artist_ids.update(client.related_artists(aid, related_per_seed))
+        except (requests.RequestException, RuntimeError):
+            pass  # keep the seed artist itself
         time.sleep(0.1)
     progress(f"Expanded to {len(artist_ids)} artists (incl. related).")
 
