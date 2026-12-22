@@ -67,6 +67,7 @@ def train_vibe(
 
     train_idx, val_idx, test_idx = _stratified_idx(genres, seed=seed)
     progress(f"Split -> train {len(train_idx)}  val {len(val_idx)}  test {len(test_idx)}")
+    torch.manual_seed(seed)  # model init and the torch draws in _gpu_augment
 
     # Data residency (GPU if it fits, else pinned CPU RAM), same policy as train_fast.
     dataset_gb = X.nbytes / 1e9

@@ -100,6 +100,9 @@ def build(base: Path, out: Path, windows: int = FIT_WINDOWS, seed: int = 0, bits
     full.flush()
     proj.flush()
     del full, proj
+    # Without meta.json the directory does not load, so a rebuild that stops from here on cannot leave new vectors
+    # beside the old transform.
+    (out / "meta.json").unlink(missing_ok=True)
     (out / "full.npy.tmp").replace(out / "full.npy")
     (out / "proj.npy.tmp").replace(out / "proj.npy")
     np.save(out / "ids.npy", ids)
@@ -125,7 +128,8 @@ def build(base: Path, out: Path, windows: int = FIT_WINDOWS, seed: int = 0, bits
                    "mu_sha256": hashlib.sha256(mean.tobytes()).hexdigest(),
                    "matrix_sha256": hashlib.sha256(matrix.tobytes()).hexdigest()},
         "built": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "secs": round(time.time() - t0, 1)}
-    (out / "meta.json").write_text(json.dumps(new, indent=1))
+    (out / "meta.json.tmp").write_text(json.dumps(new, indent=1))
+    (out / "meta.json.tmp").replace(out / "meta.json")
     return new
 
 

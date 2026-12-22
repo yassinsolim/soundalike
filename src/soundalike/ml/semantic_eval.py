@@ -390,7 +390,8 @@ def _valid_playback_excerpt(value: object) -> bool:
     return (
         value["kind"] == "strongest_nonlocal_recurrence"
         and start >= 0.0
-        and 0.0 < end - start <= PLAYBACK_EXCERPT_SECONDS
+        # To the millisecond, as both ends are rounded: 275.636 - 255.636 is a hair above 20.
+        and 0.0 < round(end - start, 3) <= PLAYBACK_EXCERPT_SECONDS
         and start <= source_start < end
         and float(value["source_window_seconds"]) == SOURCE_WINDOW_SECONDS
     )

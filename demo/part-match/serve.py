@@ -35,7 +35,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        url = urlsplit(self.path)
+        try:
+            url = urlsplit(self.path)
+        except ValueError:  # "http://[" is no URL
+            return self._send(400, b"bad request", "text/plain")
         if url.path in ("/", "/index.html"):
             return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
         if url.path == "/preview":
@@ -44,11 +47,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, b"bad id", "text/plain")
             try:
                 preview = json.loads(fetch(f"https://api.deezer.com/track/{tid}")).get("preview")
-                if not preview:
-                    return self._send(404, b"no preview", "text/plain")
-                return self._send(200, fetch(preview), "audio/mpeg")
+                audio = fetch(preview) if preview else None
             except Exception:  # noqa: BLE001 - a demo relay: any upstream failure is a 502
                 return self._send(502, b"deezer", "text/plain")
+            if audio is None:
+                return self._send(404, b"no preview", "text/plain")
+            return self._send(200, audio, "audio/mpeg")
         self._send(404, b"not found", "text/plain")
 
 

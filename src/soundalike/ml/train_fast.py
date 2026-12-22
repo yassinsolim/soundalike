@@ -63,11 +63,11 @@ def _gpu_augment(batch, crop: int, rng, training: bool = True):
     fill = out.amin(dim=(2, 3), keepdim=True)
     # Frequency mask.
     fw = int(rng.integers(1, max(2, n_mels // 8)))
-    f0 = int(rng.integers(0, n_mels - fw))
+    f0 = int(rng.integers(0, n_mels - fw + 1))
     out[:, :, f0 : f0 + fw, :] = fill
     # Time mask.
     tw = int(rng.integers(1, max(2, crop // 8)))
-    t0 = int(rng.integers(0, crop - tw))
+    t0 = int(rng.integers(0, crop - tw + 1))
     out[:, :, :, t0 : t0 + tw] = fill
     # Per-sample gain jitter.
     gain = torch.empty(b, 1, 1, 1, device=batch.device).uniform_(0.9, 1.1)
@@ -116,6 +116,7 @@ def train_packed(
 
     train_idx, val_idx, test_idx = _stratified_idx(genres, seed=seed)
     progress(f"Split -> train {len(train_idx)}  val {len(val_idx)}  test {len(test_idx)}")
+    torch.manual_seed(seed)  # model init and the torch draws in _gpu_augment
 
     # Decide data residency: keep the whole dataset on the GPU when it fits with
     # room to spare (fastest), otherwise keep it in pinned CPU RAM and stream

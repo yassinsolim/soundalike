@@ -739,6 +739,8 @@ def extract_context(
     for track in context.tracks:
         if track.track_id not in pending:
             continue
+        if max_tracks is not None and processed >= max_tracks:
+            break
         artifacts = extract_track(
             track, decoder=decoder, encoder=encoder, config=config
         )
@@ -748,8 +750,6 @@ def extract_context(
         processed += 1
         decoded_samples += artifacts.decoded_samples
         windows += len(artifacts.window_embeddings)
-        if max_tracks is not None and processed >= max_tracks:
-            break
     store.flush()
     if store.pending_count == 0:
         store.seal()
