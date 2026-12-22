@@ -3,7 +3,7 @@ import io
 import json
 from http.client import IncompleteRead
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from threading import Event
 from urllib.error import HTTPError, URLError
 
@@ -311,6 +311,39 @@ def test_batch_metadata_download_and_expired_url_refresh(client, monkeypatch):
     assert refreshes == [456]
     assert urls[-1] == "https://example.test/fresh.mp3"
     assert client.preview_path(456).stat().st_size == 10001
+
+
+@pytest.mark.parametrize("reply", [b"x" * 10001, b"short"])
+def test_simultaneous_fetches_of_one_song_share_one_download(client, monkeypatch, reply):
+    started, release = Event(), Event()
+    downloads = []
+
+    def download(*args, **kwargs):
+        downloads.append(1)
+        started.set()
+        assert release.wait(5)
+        return io.BytesIO(reply)
+
+    monkeypatch.setattr(deezer.urllib.request, "urlopen", download)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.fetch_preview, 123)
+        assert started.wait(5)
+        second = pool.submit(client.fetch_preview, 123)
+        with pytest.raises(FutureTimeout):  # it waits for the first one's file instead of writing its own
+            second.result(timeout=0.2)
+        assert len(downloads) == 1
+        release.set()
+        if len(reply) > 10_000:
+            assert first.result(5) == second.result(5) == client.preview_path(123)
+            assert client.preview_path(123).read_bytes() == reply and len(downloads) == 1
+        else:  # both hear of the failure after one song's three attempts, and a later call tries again
+            for job in (first, second):
+                with pytest.raises(RuntimeError, match="too small"):
+                    job.result(5)
+            assert len(downloads) == 3
+            with pytest.raises(RuntimeError, match="too small"):
+                client.fetch_preview(123)
+            assert len(downloads) == 6
 
 
 def test_bounded_results_refill_while_an_earlier_job_is_still_running():
