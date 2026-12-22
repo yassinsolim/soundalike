@@ -53,10 +53,17 @@ class DurationTable:
 
 
 def save(path: str | Path, seconds: Mapping[int, int | float]) -> int:
-    """Write ``durations.npz`` from track id -> seconds (non-positive lengths left out); the number of songs."""
+    """Write ``durations.npz`` from track id -> seconds (non-positive lengths left out); the number of songs.
+
+    The table is replaced only once the new one is complete."""
     known = sorted((int(tid), min(int(round(s)), MAX_SECONDS)) for tid, s in seconds.items() if s and s > 0)
     ids = np.array([tid for tid, _ in known], dtype=np.int64)
-    np.savez(path, ids=ids, seconds=np.array([s for _, s in known], dtype=np.uint16))
+    path = Path(path)
+    if path.suffix != ".npz":  # the name np.savez would write
+        path = path.with_name(path.name + ".npz")
+    tmp = path.with_name(path.name + ".tmp.npz")
+    np.savez(tmp, ids=ids, seconds=np.array([s for _, s in known], dtype=np.uint16))
+    tmp.replace(path)
     return len(ids)
 
 
