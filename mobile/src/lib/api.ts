@@ -24,20 +24,29 @@ export class ApiError extends Error {
   }
 }
 
-export async function fetchWithTimeout(
+/**
+ * Runs `read` on the response inside the timeout. Expo's fetch resolves once the
+ * headers arrive, so the body has to be read before the timer is cleared.
+ */
+export async function fetchWithTimeout<T>(
   url: string,
   timeoutMs: number,
-  signal?: AbortSignal
-): Promise<Response> {
+  read: (response: Response) => T | Promise<T>,
+  signal?: AbortSignal,
+  init?: RequestInit
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
   signal?.addEventListener("abort", onAbort);
   try {
-    return await fetch(url, {
-      signal: controller.signal,
+    const response = await fetch(url, {
       headers: { Accept: "application/json" },
+      ...init,
+      signal: controller.signal,
     });
+    return await read(response);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
@@ -91,20 +100,28 @@ export function parseRecommendations(payload: any): RecommendationSet {
   };
 }
 
-async function requestRecommendations(
+const OFFLINE_MESSAGE = "Could not reach Soundalike. Check your connection and try again.";
+
+function requestRecommendations(
   base: string,
   seed: string,
   timeoutMs: number,
   signal?: AbortSignal
 ): Promise<RecommendationSet> {
-  const response = await fetchWithTimeout(buildRecommendUrl(base, seed), timeoutMs, signal);
-  if (response.status === 422) {
-    throw new ApiError("not_in_catalog", "That song is not in the Soundalike library yet.");
-  }
-  if (!response.ok) {
-    throw new ApiError("server", `The recommendation service replied with ${response.status}.`);
-  }
-  return parseRecommendations(await response.json());
+  return fetchWithTimeout(
+    buildRecommendUrl(base, seed),
+    timeoutMs,
+    async (response) => {
+      if (response.status === 422) {
+        throw new ApiError("not_in_catalog", "That song is not in the Soundalike library yet.");
+      }
+      if (!response.ok) {
+        throw new ApiError("server", `The recommendation service replied with ${response.status}.`);
+      }
+      return parseRecommendations(await response.json());
+    },
+    signal
+  );
 }
 
 /**
@@ -127,7 +144,7 @@ export async function fetchRecommendations(
     return await requestRecommendations(FALLBACK_API, seed, FALLBACK_TIMEOUT_MS, signal);
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    throw new ApiError("offline", "Could not reach Soundalike. Check your connection and try again.");
+    throw new ApiError("offline", OFFLINE_MESSAGE);
   }
 }
 
@@ -145,6 +162,7 @@ export function parseCatalogTracks(payload: any): CatalogTrack[] {
     }));
 }
 
+/** An empty list means nothing matched. A search that failed throws instead. */
 export async function searchCatalog(
   query: string,
   limit = 12,
@@ -156,11 +174,20 @@ export async function searchCatalog(
     q: trimmed.slice(0, 120),
     limit: String(limit),
   });
-  const response = await fetchWithTimeout(
-    `${FALLBACK_API}/api/search?${params.toString()}`,
-    PRIMARY_TIMEOUT_MS,
-    signal
-  );
-  if (!response.ok) return [];
-  return parseCatalogTracks(await response.json());
+  try {
+    return await fetchWithTimeout(
+      `${FALLBACK_API}/api/search?${params.toString()}`,
+      PRIMARY_TIMEOUT_MS,
+      async (response) => {
+        if (!response.ok) {
+          throw new ApiError("server", `Search is not working right now (${response.status}).`);
+        }
+        return parseCatalogTracks(await response.json());
+      },
+      signal
+    );
+  } catch (error) {
+    if (error instanceof ApiError || signal?.aborted) throw error;
+    throw new ApiError("offline", OFFLINE_MESSAGE);
+  }
 }
