@@ -448,25 +448,32 @@ def _validate_track_embedding_dim(
     track: object, expected_dim: int, label: str
 ) -> None:
     """Validate all embedding widths on *track* against *expected_dim*."""
-    g = np.asarray(track.global_embedding, dtype=np.float64).reshape(-1)
+    if isinstance(track, _PreparedTrack):
+        if len(track.global_embedding) != expected_dim:
+            raise FusionError(
+                f"{label}: global_embedding dim {len(track.global_embedding)} != "
+                f"config.embedding_dim {expected_dim}"
+            )
+        return
+    g = np.asarray(track.global_embedding).reshape(-1)
     if len(g) != expected_dim:
         raise FusionError(
             f"{label}: global_embedding dim {len(g)} != "
             f"config.embedding_dim {expected_dim}"
         )
-    win = np.asarray(track.window_embeddings, dtype=np.float64)
+    win = np.asarray(track.window_embeddings)
     if win.ndim >= 2 and win.shape[-1] != expected_dim:
         raise FusionError(
             f"{label}: window_embeddings dim {win.shape[-1]} != "
             f"config.embedding_dim {expected_dim}"
         )
-    rep = np.asarray(track.repeated_sections, dtype=np.float64)
+    rep = np.asarray(track.repeated_sections)
     if rep.ndim == 2 and len(rep) > 0 and rep.shape[1] != expected_dim:
         raise FusionError(
             f"{label}: repeated_sections dim {rep.shape[1]} != "
             f"config.embedding_dim {expected_dim}"
         )
-    sal = np.asarray(track.salient_sections, dtype=np.float64)
+    sal = np.asarray(track.salient_sections)
     if sal.ndim == 2 and len(sal) > 0 and sal.shape[1] != expected_dim:
         raise FusionError(
             f"{label}: salient_sections dim {sal.shape[1]} != "
@@ -753,6 +760,86 @@ def _temporal_position_sim(
     return float(np.clip(1.0 - mad, 0.0, 1.0))
 
 
+@dataclass(frozen=True)
+class _PreparedTrack:
+    """One side of a pair: everything that does not depend on the other track."""
+
+    maxsim_budget: int
+    global_embedding: np.ndarray
+    window_count: int
+    budget_windows: np.ndarray
+    repeated_sections: Optional[np.ndarray]  # None when the track has none
+    salient_sections: Optional[np.ndarray]
+    repeated_indices: Optional[np.ndarray]
+    salient_indices: Optional[np.ndarray]
+    recurrence: float
+    steady_texture: float
+
+
+def _prepare_track(track: object, maxsim_budget: int, label: str) -> _PreparedTrack:
+    if isinstance(track, _PreparedTrack):
+        if track.maxsim_budget != maxsim_budget:
+            raise FusionError(f"{label}: prepared for a different maxsim_budget")
+        return track
+
+    g = _normalize_l2(
+        np.asarray(track.global_embedding, dtype=np.float64).reshape(-1)
+    )
+    windows = _normalize_rows(np.asarray(track.window_embeddings, dtype=np.float64))
+    if windows.shape[1] != len(g):
+        raise FusionError(
+            f"window_embeddings dim mismatch with global_embedding ({label})"
+        )
+    budget_windows = windows[_fixed_budget_indices(len(windows), maxsim_budget)]
+
+    def _sections(raw: object) -> Optional[np.ndarray]:
+        sections = np.asarray(raw, dtype=np.float64)
+        if sections.ndim != 2:
+            raise FusionError("section embeddings must be 2-D arrays")
+        if len(sections) == 0:
+            return None
+        if not np.all(np.isfinite(sections)):
+            raise FusionError("section embeddings contain non-finite values")
+        sections = _normalize_rows(sections)
+        if sections.shape[1] != len(g):
+            raise FusionError("repeated/salient section dim mismatch with global")
+        return sections
+
+    repeated = _sections(track.repeated_sections)
+    salient = _sections(track.salient_sections)
+    n_repeated = 0 if repeated is None else len(repeated)
+    n_salient = 0 if salient is None else len(salient)
+    return _PreparedTrack(
+        maxsim_budget=maxsim_budget,
+        global_embedding=g,
+        window_count=len(windows),
+        budget_windows=budget_windows,
+        repeated_sections=repeated,
+        salient_sections=salient,
+        repeated_indices=_validate_track_indices(
+            track, n_repeated, "repeated_indices", len(windows)
+        ),
+        salient_indices=_validate_track_indices(
+            track, n_salient, "salient_indices", len(windows)
+        ),
+        recurrence=0.5 if repeated is None else _self_recurrence(repeated),
+        steady_texture=float(
+            np.clip(1.0 - float(np.std(budget_windows @ g)), 0.0, 1.0)
+        ),
+    )
+
+
+def _section_sym_01(
+    sections_a: Optional[np.ndarray], sections_b: Optional[np.ndarray]
+) -> float:
+    if sections_a is None or sections_b is None:
+        return 0.5  # neutral fallback for empty section arrays
+    sim = sections_a @ sections_b.T
+    fwd = float(np.mean(np.max(sim, axis=1)))
+    bwd = float(np.mean(np.max(sim, axis=0)))
+    return float(np.clip((1.0 + (fwd + bwd) / 2.0) / 2.0, 0.0, 1.0))
+
+
 # ---------------------------------------------------------------------------
 # Public feature extraction
 # ---------------------------------------------------------------------------
@@ -806,88 +893,41 @@ def extract_pair_features(
     if not np.isfinite(ct_val) or not (0.0 <= ct_val <= 1.0):
         raise FusionError("coverage_threshold must be a finite value in [0, 1]")
 
-    # ---- global embeddings ------------------------------------------------
-    g_a = _normalize_l2(
-        np.asarray(track_a.global_embedding, dtype=np.float64).reshape(-1)
-    )
-    g_b = _normalize_l2(
-        np.asarray(track_b.global_embedding, dtype=np.float64).reshape(-1)
-    )
-    dim_a = len(g_a)
-    dim_b = len(g_b)
-    if dim_a != dim_b:
+    # ---- per-track preparation --------------------------------------------
+    a = _prepare_track(track_a, maxsim_budget, "track_a")
+    b = _prepare_track(track_b, maxsim_budget, "track_b")
+    g_a, g_b = a.global_embedding, b.global_embedding
+    if len(g_a) != len(g_b):
         raise FusionError(
-            f"global embedding dims differ: {dim_a} vs {dim_b}"
+            f"global embedding dims differ: {len(g_a)} vs {len(g_b)}"
         )
     global_cos = float(np.clip(np.dot(g_a, g_b), -1.0, 1.0))
     global_cosine_01 = (1.0 + global_cos) / 2.0
 
-    # ---- budget windows ---------------------------------------------------
-    win_a = _normalize_rows(
-        np.asarray(track_a.window_embeddings, dtype=np.float64)
-    )
-    win_b = _normalize_rows(
-        np.asarray(track_b.window_embeddings, dtype=np.float64)
-    )
-    if win_a.shape[1] != dim_a:
-        raise FusionError("window_embeddings dim mismatch with global_embedding (track_a)")
-    if win_b.shape[1] != dim_b:
-        raise FusionError("window_embeddings dim mismatch with global_embedding (track_b)")
-    n_win_a = len(win_a)
-    n_win_b = len(win_b)
-    bud_a = win_a[_fixed_budget_indices(n_win_a, maxsim_budget)]
-    bud_b = win_b[_fixed_budget_indices(n_win_b, maxsim_budget)]
-
     # ---- uniform MaxSim ---------------------------------------------------
-    sim_u = bud_a @ bud_b.T
-    fwd_raw = float(np.mean(np.max(sim_u, axis=1)))
-    bwd_raw = float(np.mean(np.max(sim_u, axis=0)))
+    sim_u = a.budget_windows @ b.budget_windows.T
+    max_cos_ab = np.max(sim_u, axis=1)  # (B,) best match per A window
+    max_cos_ba = np.max(sim_u, axis=0)  # (B,) best match per B window
+    fwd_raw = float(np.mean(max_cos_ab))
+    bwd_raw = float(np.mean(max_cos_ba))
     uni_ab_01 = (1.0 + fwd_raw) / 2.0
     uni_ba_01 = (1.0 + bwd_raw) / 2.0
     uni_sym_01 = (uni_ab_01 + uni_ba_01) / 2.0
 
     # ---- top-k MaxSim (uses top_k) ---------------------------------------
-    max_cos_ab = np.max(sim_u, axis=1)  # (B,) best match per A window
-    max_cos_ba = np.max(sim_u, axis=0)  # (B,) best match per B window
     k = min(top_k, maxsim_budget)
     topk_ab_vals = np.sort(max_cos_ab)[-k:]
     topk_ba_vals = np.sort(max_cos_ba)[-k:]
     topk_ab_01 = (1.0 + float(np.mean(topk_ab_vals))) / 2.0
     topk_ba_01 = (1.0 + float(np.mean(topk_ba_vals))) / 2.0
 
-    # ---- section MaxSim helpers -------------------------------------------
-    def _section_sym_01(sa: object, sb: object) -> float:
-        ra = np.asarray(sa, dtype=np.float64)
-        rb = np.asarray(sb, dtype=np.float64)
-        if ra.ndim != 2 or rb.ndim != 2:
-            raise FusionError("section embeddings must be 2-D arrays")
-        if len(ra) == 0 or len(rb) == 0:
-            return 0.5  # neutral fallback for empty section arrays
-        if not np.all(np.isfinite(ra)):
-            raise FusionError("section embeddings contain non-finite values")
-        if not np.all(np.isfinite(rb)):
-            raise FusionError("section embeddings contain non-finite values")
-        ra = _normalize_rows(ra)
-        rb = _normalize_rows(rb)
-        if ra.shape[1] != dim_a:
-            raise FusionError("repeated/salient section dim mismatch with global")
-        if rb.shape[1] != dim_b:
-            raise FusionError("repeated/salient section dim mismatch with global")
-        sim = ra @ rb.T
-        fwd = float(np.mean(np.max(sim, axis=1)))
-        bwd = float(np.mean(np.max(sim, axis=0)))
-        return float(np.clip((1.0 + (fwd + bwd) / 2.0) / 2.0, 0.0, 1.0))
-
-    repeated_sym_01 = _section_sym_01(
-        track_a.repeated_sections, track_b.repeated_sections
-    )
-    salient_sym_01 = _section_sym_01(
-        track_a.salient_sections, track_b.salient_sections
-    )
+    # ---- section MaxSim ---------------------------------------------------
+    repeated_sym_01 = _section_sym_01(a.repeated_sections, b.repeated_sections)
+    salient_sym_01 = _section_sym_01(a.salient_sections, b.salient_sections)
 
     # ---- coverage (reuses uniform sim matrix) -----------------------------
-    max_01_a = (1.0 + np.max(sim_u, axis=1)) / 2.0
-    max_01_b = (1.0 + np.max(sim_u, axis=0)) / 2.0
+    max_01_a = (1.0 + max_cos_ab) / 2.0
+    max_01_b = (1.0 + max_cos_ba) / 2.0
     coverage_a = float(np.mean(max_01_a >= coverage_threshold))
     coverage_b = float(np.mean(max_01_b >= coverage_threshold))
 
@@ -895,44 +935,15 @@ def extract_pair_features(
     asymmetry_utility = float(np.clip(1.0 - abs(uni_ab_01 - uni_ba_01), 0.0, 1.0))
 
     # ---- recurrence indicator ---------------------------------------------
-    def _safe_recur(sections: object) -> float:
-        s = np.asarray(sections, dtype=np.float64)
-        if s.ndim != 2:
-            raise FusionError("section embeddings must be 2-D arrays")
-        if len(s) < 2:
-            return 0.5
-        if not np.all(np.isfinite(s)):
-            raise FusionError("repeated section embeddings contain non-finite values")
-        s = _normalize_rows(s)
-        return _self_recurrence(s)
+    recurrence_indicator = float((a.recurrence + b.recurrence) / 2.0)
 
-    recurrence_indicator = float(
-        (_safe_recur(track_a.repeated_sections)
-         + _safe_recur(track_b.repeated_sections)) / 2.0
+    # ---- temporal positions -----------------------------------------------
+    repeated_temporal = _temporal_position_sim(
+        a.repeated_indices, a.window_count, b.repeated_indices, b.window_count
     )
-
-    # ---- steady texture ---------------------------------------------------
-    cos_a = bud_a @ g_a
-    cos_b = bud_b @ g_b
-    steady_a = float(np.clip(1.0 - float(np.std(cos_a)), 0.0, 1.0))
-    steady_b = float(np.clip(1.0 - float(np.std(cos_b)), 0.0, 1.0))
-
-    # ---- validate and use indices -----------------------------------------
-    rep_a_raw = np.asarray(track_a.repeated_sections, dtype=np.float64)
-    rep_b_raw = np.asarray(track_b.repeated_sections, dtype=np.float64)
-    sal_a_raw = np.asarray(track_a.salient_sections, dtype=np.float64)
-    sal_b_raw = np.asarray(track_b.salient_sections, dtype=np.float64)
-    n_rep_a = len(rep_a_raw) if rep_a_raw.ndim == 2 else 0
-    n_rep_b = len(rep_b_raw) if rep_b_raw.ndim == 2 else 0
-    n_sal_a = len(sal_a_raw) if sal_a_raw.ndim == 2 else 0
-    n_sal_b = len(sal_b_raw) if sal_b_raw.ndim == 2 else 0
-    rep_idx_a = _validate_track_indices(track_a, n_rep_a, "repeated_indices", n_win_a)
-    rep_idx_b = _validate_track_indices(track_b, n_rep_b, "repeated_indices", n_win_b)
-    sal_idx_a = _validate_track_indices(track_a, n_sal_a, "salient_indices", n_win_a)
-    sal_idx_b = _validate_track_indices(track_b, n_sal_b, "salient_indices", n_win_b)
-
-    repeated_temporal = _temporal_position_sim(rep_idx_a, n_win_a, rep_idx_b, n_win_b)
-    salient_temporal = _temporal_position_sim(sal_idx_a, n_win_a, sal_idx_b, n_win_b)
+    salient_temporal = _temporal_position_sim(
+        a.salient_indices, a.window_count, b.salient_indices, b.window_count
+    )
 
     pf = PairFeatures(
         global_cosine=float(np.clip(global_cosine_01, 0.0, 1.0)),
@@ -945,8 +956,8 @@ def extract_pair_features(
         coverage_topk_b=float(np.clip(coverage_b, 0.0, 1.0)),
         asymmetry_utility=asymmetry_utility,
         recurrence_indicator=float(np.clip(recurrence_indicator, 0.0, 1.0)),
-        steady_texture_a=steady_a,
-        steady_texture_b=steady_b,
+        steady_texture_a=a.steady_texture,
+        steady_texture_b=b.steady_texture,
         topk_maxsim_ab=float(np.clip(topk_ab_01, 0.0, 1.0)),
         topk_maxsim_ba=float(np.clip(topk_ba_01, 0.0, 1.0)),
         repeated_temporal_sim=float(np.clip(repeated_temporal, 0.0, 1.0)),
@@ -1217,6 +1228,11 @@ class FusionModel:
             coverage_threshold=self._config.coverage_threshold,
         )
 
+    def prepare_track(self, track: object) -> object:
+        """Precompute one track's side for repeated extract_pair_features calls."""
+        _validate_track_embedding_dim(track, self._config.embedding_dim, "track")
+        return _prepare_track(track, self._config.maxsim_budget, "track")
+
     def embed_track(
         self,
         track: object,
@@ -1321,6 +1337,17 @@ class FusionModel:
             return out
         raise FusionError(f"unknown kind {self._config.kind!r}")
 
+    def score_embeddings(
+        self, query: np.ndarray, candidates: Sequence[np.ndarray]
+    ) -> np.ndarray:
+        """Score embed_track outputs; equals score_candidates on their tracks."""
+        if self._config.kind != "channel_gated_embedding":
+            raise FusionError(
+                "score_embeddings is only available for channel_gated_embedding models"
+            )
+        cos = np.array([np.dot(query, c) for c in candidates], dtype=np.float64)
+        return np.clip((1.0 + np.clip(cos, -1.0, 1.0)) / 2.0, 0.0, 1.0)
+
     def score_candidates(
         self,
         query: object,
@@ -1331,23 +1358,15 @@ class FusionModel:
         """Score multiple candidates.  Returns (N,) float64, all in [0, 1]."""
         if ablation not in ABLATIONS:
             raise FusionError(f"unknown ablation {ablation!r}")
-        out = np.empty(len(candidates), dtype=np.float64)
         if self._config.kind == "channel_gated_embedding":
-            gates = self._weights["gates"]
-            emb_q = _embed_track_channel_gated(
-                gates, query, self._config.maxsim_budget,
-                ablation, self._config.embedding_dim,
+            return self.score_embeddings(
+                self.embed_track(query, ablation=ablation),
+                [self.embed_track(c, ablation=ablation) for c in candidates],
             )
-            for i, c in enumerate(candidates):
-                emb_c = _embed_track_channel_gated(
-                    gates, c, self._config.maxsim_budget,
-                    ablation, self._config.embedding_dim,
-                )
-                cos = float(np.clip(np.dot(emb_q, emb_c), -1.0, 1.0))
-                out[i] = float(np.clip((1.0 + cos) / 2.0, 0.0, 1.0))
-        else:
-            for i, c in enumerate(candidates):
-                out[i] = self.score_candidate(query, c, ablation=ablation)
+        query = self.prepare_track(query)
+        out = np.empty(len(candidates), dtype=np.float64)
+        for i, c in enumerate(candidates):
+            out[i] = self.score_candidate(query, c, ablation=ablation)
         return out
 
 

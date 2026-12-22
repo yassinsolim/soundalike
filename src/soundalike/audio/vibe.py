@@ -138,10 +138,15 @@ def vibe_from_signal(y: np.ndarray, sr: int) -> VibeFeatures:
     if y.size == 0:
         raise ValueError("Empty audio signal.")
 
-    tempo = float(np.atleast_1d(librosa.beat.beat_track(y=y, sr=sr)[0])[0])
+    # One STFT feeds every spectral feature below; librosa would otherwise redo
+    # it inside each call. The values are identical.
+    amplitude = np.abs(librosa.stft(y, n_fft=2048))
+    stft = amplitude ** 2
+    log_mel = librosa.power_to_db(librosa.feature.melspectrogram(S=stft, sr=sr))
 
-    # Power spectrogram once, reused for bands + brightness.
-    stft = np.abs(librosa.stft(y, n_fft=2048)) ** 2
+    beat_env = librosa.onset.onset_strength(S=log_mel, sr=sr, aggregate=np.median)
+    tempo = float(np.atleast_1d(librosa.beat.beat_track(onset_envelope=beat_env, sr=sr)[0])[0])
+
     freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
     band_energy = np.array(
         [stft[(freqs >= lo) & (freqs < hi)].mean() if np.any((freqs >= lo) & (freqs < hi))
@@ -151,8 +156,8 @@ def vibe_from_signal(y: np.ndarray, sr: int) -> VibeFeatures:
     bands = (band_energy / total).tolist()
     low_end_ratio = float(bands[0] + bands[1])  # sub + bass
 
-    centroid = float(np.mean(librosa.feature.spectral_centroid(y=y, sr=sr)))
-    rolloff = float(np.mean(librosa.feature.spectral_rolloff(y=y, sr=sr)))
+    centroid = float(np.mean(librosa.feature.spectral_centroid(S=amplitude, sr=sr)))
+    rolloff = float(np.mean(librosa.feature.spectral_rolloff(S=amplitude, sr=sr)))
 
     # Dynamics from the RMS energy envelope.
     rms = librosa.feature.rms(y=y)[0]
@@ -161,10 +166,11 @@ def vibe_from_signal(y: np.ndarray, sr: int) -> VibeFeatures:
     dynamic_range = float(np.percentile(rms, 95) - np.percentile(rms, 10))
     crest = float(rms.max() / (rms_mean + 1e-9))
 
-    onset_env = librosa.onset.onset_detect(y=y, sr=sr, units="time")
-    onset_rate = float(len(onset_env) / max(len(y) / sr, 1e-6))
+    onset_env = librosa.onset.onset_strength(S=log_mel, sr=sr)
+    onsets = librosa.onset.onset_detect(onset_envelope=onset_env, sr=sr, units="time")
+    onset_rate = float(len(onsets) / max(len(y) / sr, 1e-6))
 
-    mfcc = np.mean(librosa.feature.mfcc(y=y, sr=sr, n_mfcc=N_MFCC), axis=1)
+    mfcc = np.mean(librosa.feature.mfcc(S=log_mel, sr=sr, n_mfcc=N_MFCC), axis=1)
 
     return VibeFeatures(
         tempo=tempo, brightness=centroid, rolloff=rolloff, onset_rate=onset_rate,

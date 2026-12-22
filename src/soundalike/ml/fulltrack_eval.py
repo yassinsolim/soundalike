@@ -16,7 +16,7 @@ import statistics
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -324,21 +324,44 @@ def _paired_bootstrap_delta(
     }
 
 
-def _tag_jaccard_relevance(
-    query_tags: Sequence[str],
-    candidate_tags: Sequence[str],
+def _relevance_rows(
+    fold: ArtistFold,
+    selected: Sequence[JamendoTrack],
+    query_count: int,
     *,
     min_shared_tags: int,
     min_tag_jaccard: float,
-) -> float:
-    query_tags = set(query_tags)
-    candidate_tags = set(candidate_tags)
-    shared = len(query_tags.intersection(candidate_tags))
-    union = len(query_tags.union(candidate_tags))
-    if shared < min_shared_tags or not union:
-        return 0.0
-    jaccard = shared / union
-    return float(jaccard if jaccard >= min_tag_jaccard else 0.0)
+) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Yield (eligible, relevant, relevant tag Jaccard) positions per query.
+
+    Counting shared tags through per-tag position lists keeps a full test
+    partition (about 11k x 11k pairs) out of Python loops.
+    """
+    positions_by_tag: Dict[str, List[int]] = {}
+    for position, track in enumerate(selected):
+        for tag in fold.track_tags[track.track_id]:
+            positions_by_tag.setdefault(tag, []).append(position)
+    postings = {
+        tag: np.asarray(positions, dtype=np.int64)
+        for tag, positions in positions_by_tag.items()
+    }
+    tag_counts = np.asarray(
+        [len(fold.track_tags[track.track_id]) for track in selected], dtype=np.int64
+    )
+    artist_ids = np.asarray([track.artist_id for track in selected], dtype=np.int64)
+    for query_position in range(query_count):
+        shared = np.zeros(len(selected), dtype=np.int64)
+        for tag in fold.track_tags[selected[query_position].track_id]:
+            shared[postings[tag]] += 1
+        jaccard = shared / (tag_counts[query_position] + tag_counts - shared)
+        # The query itself shares its own artist, so this also drops it.
+        eligible = artist_ids != artist_ids[query_position]
+        relevant = np.flatnonzero(
+            eligible
+            & (shared >= max(1, min_shared_tags))
+            & (jaccard >= min_tag_jaccard)
+        )
+        yield np.flatnonzero(eligible), relevant, jaccard[relevant]
 
 
 def _validated_tags(value: object, *, where: str) -> Tuple[str, ...]:
@@ -450,27 +473,22 @@ def _expected_query_descriptor_sha256(
     selected: Sequence[JamendoTrack],
     config: EvaluationConfig,
 ) -> str:
-    queries = (
+    query_count = len(
         selected[: config.query_limit]
         if config.query_limit is not None
         else selected
     )
     descriptors = []
     skipped = 0
-    for query in queries:
-        relevant = sum(
-            bool(
-                _tag_jaccard_relevance(
-                    fold.track_tags[query.track_id],
-                    fold.track_tags[candidate.track_id],
-                    min_shared_tags=config.min_shared_tags,
-                    min_tag_jaccard=config.min_tag_jaccard,
-                )
-            )
-            for candidate in selected
-            if candidate.track_id != query.track_id
-            and candidate.artist_id != query.artist_id
-        )
+    rows = _relevance_rows(
+        fold,
+        selected,
+        query_count,
+        min_shared_tags=config.min_shared_tags,
+        min_tag_jaccard=config.min_tag_jaccard,
+    )
+    for query, (_, relevant_positions, _) in zip(selected, rows):
+        relevant = len(relevant_positions)
         if not relevant:
             skipped += 1
             continue
@@ -688,9 +706,8 @@ def _method_ranking(
     if scores.shape != candidate_indices.shape or not np.all(np.isfinite(scores)):
         raise FullTrackEvaluationError("reranker scores are invalid")
     reranked = candidate_indices[np.argsort(-scores, kind="stable")]
-    candidate_set = set(int(value) for value in candidate_indices)
-    tail = [int(value) for value in global_order if int(value) not in candidate_set]
-    return np.concatenate((reranked, np.asarray(tail, dtype=np.int64)))
+    tail = global_order[~np.isin(global_order, candidate_indices)]
+    return np.concatenate((reranked, tail))
 
 
 
@@ -969,7 +986,9 @@ def _score_trained_candidate_pool(
     trained_bindings: Mapping[
         str, Tuple["_TrainedModelBinding", str]
     ],
+    embedding_cache: Optional[Dict[Tuple[str, int], np.ndarray]] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, float]]:
+    """Score one pool; ``embedding_cache`` keeps track embeddings across queries."""
     feature_groups: Dict[Tuple[int, int, int, float], List[str]] = {}
     channel_methods: List[str] = []
     for method_id, (binding, _) in trained_bindings.items():
@@ -990,9 +1009,12 @@ def _score_trained_candidate_pool(
     for method_ids in feature_groups.values():
         representative = trained_bindings[method_ids[0]][0].model
         feature_started = time.perf_counter()
+        prepared_query = representative.prepare_track(query)
         feature_vectors = np.stack(
             [
-                representative.extract_pair_features(query, candidate).to_vector()
+                representative.extract_pair_features(
+                    prepared_query, candidate
+                ).to_vector()
                 for candidate in candidates
             ]
         )
@@ -1010,9 +1032,22 @@ def _score_trained_candidate_pool(
     for method_id in channel_methods:
         binding, ablation = trained_bindings[method_id]
         scoring_started = time.perf_counter()
-        scores[method_id] = binding.model.score_candidates(
-            query, candidates, ablation=ablation
-        )
+        if embedding_cache is None:
+            scores[method_id] = binding.model.score_candidates(
+                query, candidates, ablation=ablation
+            )
+        else:
+            embeddings = []
+            for track in (query, *candidates):
+                key = (method_id, int(track.track_id))
+                if key not in embedding_cache:
+                    embedding_cache[key] = binding.model.embed_track(
+                        track, ablation=ablation
+                    )
+                embeddings.append(embedding_cache[key])
+            scores[method_id] = binding.model.score_embeddings(
+                embeddings[0], embeddings[1:]
+            )
         latencies[method_id] = time.perf_counter() - scoring_started
     return scores, latencies
 
@@ -1101,44 +1136,32 @@ def evaluate_jamendo(
         dtype=np.float32,
     )
     globals_matrix = normalize_rows(globals_matrix)
-    track_by_id = {track.track_id: track for track in selected}
     # --- Preload stored tracks for trained models ---
     stored_tracks: Dict[int, object] = {}
     if trained_bindings:
         for track_id in selected_ids:
             stored_tracks[int(track_id)] = reader.read_track(track_id)
     stored_track_list = [stored_tracks.get(tid) for tid in selected_ids] if trained_bindings else []
+    embedding_cache: Dict[Tuple[str, int], np.ndarray] = {}
+    selected_id_array = np.asarray(selected_ids, dtype=np.int64)
 
     method_metrics: Dict[str, List[QueryMetrics]] = {method: [] for method in all_methods}
     method_latencies: Dict[str, List[float]] = {method: [] for method in all_methods}
     query_records = []
     skipped_no_relevant = 0
 
-    for query in queries:
+    relevance_rows = _relevance_rows(
+        fold,
+        selected,
+        len(queries),
+        min_shared_tags=config.min_shared_tags,
+        min_tag_jaccard=config.min_tag_jaccard,
+    )
+    for query, (eligible, relevant_positions, grades) in zip(queries, relevance_rows):
         query_position = id_to_position[query.track_id]
-        eligible = np.asarray(
-            [
-                index
-                for index, candidate in enumerate(selected)
-                if candidate.track_id != query.track_id
-                and candidate.artist_id != query.artist_id
-            ],
-            dtype=np.int64,
+        relevant = dict(
+            zip(selected_id_array[relevant_positions].tolist(), grades.tolist())
         )
-        relevant = {
-            candidate.track_id: grade
-            for candidate in selected
-            if (
-                grade := _tag_jaccard_relevance(
-                    fold.track_tags[query.track_id],
-                    fold.track_tags[candidate.track_id],
-                    min_shared_tags=config.min_shared_tags,
-                    min_tag_jaccard=config.min_tag_jaccard,
-                )
-            )
-            if candidate.track_id != query.track_id
-            and candidate.artist_id != query.artist_id
-        }
         if not relevant:
             skipped_no_relevant += 1
             continue
@@ -1202,6 +1225,7 @@ def evaluate_jamendo(
                 query_stored,
                 candidate_tracks,
                 trained_bindings_map,
+                embedding_cache,
             )
             for mid in trained_methods:
                 t_scores = np.asarray(trained_scores[mid], dtype=np.float64)
@@ -1212,7 +1236,7 @@ def evaluate_jamendo(
 
         record_metrics = {}
         for method, order in orders.items():
-            ranked_ids = [selected[int(index)].track_id for index in order]
+            ranked_ids = selected_id_array[order].tolist()
             metrics = _query_metrics(
                 ranked_ids,
                 relevant,

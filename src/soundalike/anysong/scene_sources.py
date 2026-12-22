@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -42,12 +43,22 @@ PROPS = {"P27": "?item wdt:P27 ?val .", "P495": "?item wdt:P495 ?val .",
 
 def _rows(path: Path):
     if path.exists():
-        with path.open(encoding="utf-8") as fh:
+        with path.open(encoding="utf-8", errors="replace") as fh:  # a line can be torn inside a character
             for line in fh:
                 try:
                     yield json.loads(line)
                 except ValueError:
                     continue  # a torn final line is fetched again
+
+
+def _append(path: Path):
+    """Open for appending; a torn final line is ended first, so it does not swallow the next row."""
+    with path.open("a+b") as fh:
+        if fh.tell():
+            fh.seek(-1, 2)
+            if fh.read(1) != b"\n":
+                fh.write(b"\n")
+    return path.open("a", encoding="utf-8")
 
 
 def _done(path: Path, key: str) -> set[int]:
@@ -56,7 +67,7 @@ def _done(path: Path, key: str) -> set[int]:
 
 class _Sink:
     def __init__(self, path: Path):
-        self.fh, self.lock, self.count = path.open("a", encoding="utf-8"), threading.Lock(), 0
+        self.fh, self.lock, self.count = _append(path), threading.Lock(), 0
 
     def write(self, row: dict) -> None:
         with self.lock:
@@ -111,7 +122,7 @@ def sparql(query: str, retries: int = 6) -> list[dict]:
                 return json.load(resp)["results"]["bindings"]
         except HTTPError as exc:
             time.sleep(float(exc.headers.get("Retry-After") or 10 * (attempt + 1)))
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPException):
             time.sleep(5 * (attempt + 1))
     raise RuntimeError("Wikidata query failed after retries")
 
@@ -161,7 +172,9 @@ def label_values(out: Path, batch: int = 200, query=sparql) -> None:
             entry["label"] = b.get("label", {}).get("value", entry["label"])
             if "parent" in b and _qid(b["parent"]["value"]) not in entry["parents"]:
                 entry["parents"].append(_qid(b["parent"]["value"]))
-    path.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -196,7 +209,7 @@ def main(argv: list[str] | None = None) -> None:
             wanted.update(int(r[0]) for r in row.get("related") or [] if r and r[0])
         path = args.out / "wikidata_artists.jsonl"
         todo = sorted(wanted - {int(row["dz"]) for row in _rows(path)})
-        with path.open("a", encoding="utf-8") as fh:
+        with _append(path) as fh:
             for start in range(0, len(todo), args.batch):
                 for row in artist_facts(todo[start:start + args.batch]).values():
                     fh.write(json.dumps(row) + "\n")

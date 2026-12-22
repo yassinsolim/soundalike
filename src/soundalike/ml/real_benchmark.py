@@ -346,6 +346,12 @@ class ProductionRanker:
         ], dtype=np.int64)
         rng = np.random.default_rng(self._seed)
         refs = rng.choice(eligible, size=min(n_reference, len(eligible)), replace=False)
+        # primary_artist() keeps "A & B" whole, so check every credited artist.
+        # Dropping rows after the draw leaves the other references unchanged.
+        refs = np.asarray([
+            i for i in refs
+            if credited_artists(str(self.artists[i])).isdisjoint(self._heldout)
+        ], dtype=np.int64)
         reference = self.rec._neural[refs]
         density = np.empty(len(self.titles), dtype=np.float32)
         chunk = 8192

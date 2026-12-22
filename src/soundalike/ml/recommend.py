@@ -84,6 +84,10 @@ class TrainedRecommender:
         order = np.argsort(sims)[::-1]
         out = []
         for i in order:
+            # The seed itself is often in the library; it is not a recommendation.
+            if (str(self.titles[i]).casefold() == track.title.casefold()
+                    and str(self.artists[i]).casefold() == track.artist.casefold()):
+                continue
             out.append((str(self.titles[i]), str(self.artists[i]), str(self.labels[i]),
                         float(sims[i])))
             if len(out) >= n:

@@ -992,7 +992,8 @@ class FullTrackStoreReader:
             dtype="<f2",
             shape=(self.binding.track_count, self.binding.embedding_dim),
         )
-        uri = f"file:{(self.root / 'ledger.sqlite3').as_posix()}?mode=ro"
+        # as_uri escapes "#", "?" and "%", which SQLite would otherwise interpret.
+        uri = (self.root / "ledger.sqlite3").as_uri() + "?mode=ro"
         self._connection = sqlite3.connect(uri, uri=True)
         self._connection.row_factory = sqlite3.Row
         rows = self._connection.execute(

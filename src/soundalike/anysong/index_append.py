@@ -101,6 +101,8 @@ def append_channel(channel: Channel, base: Path, emb: Path, out: Path, keep: set
     np.save(out / "norms.npy", np.concatenate([np.load(base / "norms.npy"), norms]))
     if scale is not None:
         np.save(out / "proj_scale.npy", np.concatenate([np.load(base / "proj_scale.npy"), scale]))
+    else:
+        (out / "proj_scale.npy").unlink(missing_ok=True)
     for name in _COPIED:
         if (base / name).exists():
             shutil.copyfile(base / name, out / name)

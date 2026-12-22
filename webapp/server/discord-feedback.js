@@ -21,7 +21,9 @@ const REASON_LABELS = {
 function discordText(value, maximumLength = 180) {
   return String(value)
     .slice(0, maximumLength)
-    .replace(/([\\`*_~|>#])/gu, "\\$1")
+    // The cut may fall inside an emoji.
+    .replace(/[\ud800-\udbff]$/, "")
+    .replace(/([\\`*_~|>#[\]])/gu, "\\$1")
     .replace(/</gu, "\\<")
     .replace(/@/gu, "@\u200b");
 }

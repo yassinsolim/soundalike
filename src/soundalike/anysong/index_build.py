@@ -173,6 +173,7 @@ def build_channel(channel: Channel, emb: Path, out: Path, dim: int, keep: set[in
         (out / "proj_scale.npy").unlink(missing_ok=True)
     if mu is not None:
         np.save(out / "mu.npy", mu.cpu().numpy())
+    (out / "hub.npy").unlink(missing_ok=True)  # hub_build's, of the index this one replaces
     meta = {"channel": channel.name, "model": channel.model, "prep": channel.prep, "mode": channel.mode,
             "n": n, "windows": w, "dim": d_full, "proj_dim": dim, "proj_bits": bits, "energy": round(energy, 6),
             "candidates": candidates,

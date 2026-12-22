@@ -66,6 +66,7 @@ NO_TAG_SELF_SUPERVISION_NOTICE = (
 
 _MAX_JSON_BYTES = 8 * 1024 * 1024
 _MAX_NPZ_BYTES = 256 * 1024 * 1024
+_MINING_BLOCK_PAIRS = 128
 _UTC_RE_SUFFIX = "Z"
 
 
@@ -1354,6 +1355,21 @@ def mine_negatives(
     if len(views) < 4:
         raise FullTrackTrainingError("negative mining requires at least two view pairs")
     view_globals = np.stack([_normalise_vector(v.global_embedding) for v in views])
+    pair_artists = np.asarray([int(pair.artist_id) for pair in dataset.pairs], dtype=np.int64)
+    # Per view side: pair indices in (track ID, view index, index) order.
+    ordered_pairs = [
+        np.asarray(
+            sorted(
+                range(side, len(views), 2),
+                key=lambda idx: (int(views[idx].track_id), int(views[idx].view_index), idx),
+            ),
+            dtype=np.int64,
+        )
+        // 2
+        for side in (0, 1)
+    ]
+    # Bounds how far a matrix product may round away from the exact np.dot score.
+    score_slack = 4.0 * view_globals.shape[1] * float(np.finfo(np.float64).eps)
     hard_n = int(cfg.hard_negatives)
     random_n = int(cfg.random_negatives)
     total_n = hard_n + random_n
@@ -1371,49 +1387,52 @@ def mine_negatives(
     same_track_violations = 0
 
     for pair_index, pair in enumerate(dataset.pairs):
+        block_row = pair_index % _MINING_BLOCK_PAIRS
+        if block_row == 0:
+            block_end = 2 * (pair_index + _MINING_BLOCK_PAIRS)
+            block_scores = [
+                view_globals[2 * pair_index + side : block_end : 2] @ view_globals[1 - side :: 2].T
+                for side in (0, 1)
+            ]
         for query_side in (0, 1):
             q_idx = 2 * pair_index + query_side
             p_idx = 2 * pair_index + (1 - query_side)
             q_view = views[q_idx]
             p_view = views[p_idx]
             candidate_side = 1 - query_side
-            eligible: List[int] = []
-            for other_pair_index, other_pair in enumerate(dataset.pairs):
-                if other_pair_index == pair_index:
-                    continue
-                if int(other_pair.artist_id) == int(pair.artist_id):
-                    continue
-                eligible.append(2 * other_pair_index + candidate_side)
-            if not eligible:
+            candidate_pairs = ordered_pairs[candidate_side]
+            # The query's own pair shares its artist, so this also drops it.
+            eligible_pairs = candidate_pairs[pair_artists[candidate_pairs] != int(pair.artist_id)]
+            if not len(eligible_pairs):
                 raise FullTrackTrainingError(
                     f"no eligible different-artist negatives for track {pair.track_id}"
                 )
+            eligible = 2 * eligible_pairs + candidate_side
+            shortlist = eligible
+            if 0 < hard_n < len(eligible):
+                approximate = block_scores[query_side][block_row, eligible_pairs]
+                cutoff = np.partition(approximate, -hard_n)[-hard_n]
+                shortlist = eligible[approximate >= cutoff - score_slack]
             scored = []
-            for cand_idx in eligible:
+            for cand_idx in shortlist.tolist():
                 score = float(np.dot(view_globals[q_idx], view_globals[cand_idx]))
                 cand = views[cand_idx]
                 scored.append((-score, int(cand.track_id), int(cand.view_index), int(cand_idx)))
             scored.sort()
             hard = [item[3] for item in scored[: min(hard_n, len(scored))]]
-            hard_set = set(hard)
-            remaining = [idx for idx in eligible if idx not in hard_set]
-            remaining.sort(key=lambda idx: (int(views[idx].track_id), int(views[idx].view_index), int(idx)))
+            remaining = eligible[~np.isin(eligible, hard)]
             rng = _rng_for("random-negatives", dataset.dataset_hash, int(seed), pair_index, query_side)
             random_choices: List[int] = []
             if random_n > 0:
-                if remaining:
-                    perm = rng.permutation(np.asarray(remaining, dtype=np.int64))
+                if len(remaining):
+                    perm = rng.permutation(remaining)
                     random_choices.extend(int(v) for v in perm[: min(random_n, len(perm))].tolist())
                 deficit = random_n - len(random_choices)
                 if deficit > 0:
                     # Deterministic replacement is allowed only after all
                     # non-hard eligible negatives have been consumed once.
-                    pool = sorted(
-                        eligible,
-                        key=lambda idx: (int(views[idx].track_id), int(views[idx].view_index), int(idx)),
-                    )
                     random_choices.extend(
-                        int(pool[int(rng.integers(0, len(pool)))]) for _ in range(deficit)
+                        int(eligible[int(rng.integers(0, len(eligible)))]) for _ in range(deficit)
                     )
             negs = hard + random_choices
             masks = [True] * len(hard) + [False] * len(random_choices)
