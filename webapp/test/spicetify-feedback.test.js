@@ -682,6 +682,7 @@ test("daily digest is authenticated, redacted, and processed once", async () => 
       },
     });
   }
+  storage.lists = []; // submitting also lists, to count the day's records
   const messages = [];
   const handler = createFeedbackDigestHandler(storage, {
     cronSecret: "test-cron-secret",

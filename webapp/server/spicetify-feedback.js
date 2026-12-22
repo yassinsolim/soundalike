@@ -2,6 +2,7 @@ import {
   isObjectNotFound as isNotFound,
   get as storageGet,
   head as storageHead,
+  list as storageList,
   put as storagePut,
 } from "./storage.js";
 import { createHash } from "node:crypto";
@@ -12,12 +13,24 @@ import {
   createDiscordWebhookSender,
   formatFeedbackNotification,
 } from "./discord-feedback.js";
+import {
+  createSlidingWindow,
+  createWriteLimiter,
+  RateLimitError,
+} from "./rate-limit.js";
 
 export const FEEDBACK_BLOB_PREFIX = "spicetify-feedback/match-quality-v1/";
 export const FEEDBACK_DIGEST_INPUT_PREFIX =
   "spicetify-feedback/digest-input-v1/";
 export const MAX_FEEDBACK_BODY_BYTES = 32 * 1024;
 export const MAX_FEEDBACK_STORED_BYTES = 40 * 1024;
+// New ratings one network may send in an hour, and everyone in a UTC day. The
+// daily limit keeps the digest far below the record count it refuses.
+export const FEEDBACK_PER_HOUR = 10;
+export const FEEDBACK_PER_DAY = 2_000;
+// Immediate Discord messages an hour. Ratings beyond it are still stored and
+// counted in the daily digest.
+export const DISCORD_PER_HOUR = 30;
 
 const SURVEY_VERSION = "spicetify-match-feedback-v1";
 const MOBILE_SELECTION_POLICY = "mobile-top-20-model-quality-v1";
@@ -367,8 +380,9 @@ async function exists(storage, pathname) {
   }
 }
 
-async function persist(storage, pathname, body) {
+async function persist(storage, pathname, body, reserve) {
   if (await exists(storage, pathname)) return false;
+  const slot = await reserve?.();
   try {
     await storage.put(pathname, body, {
       access: "private",
@@ -378,6 +392,7 @@ async function persist(storage, pathname, body) {
     });
     return true;
   } catch (error) {
+    slot?.release();
     if (await exists(storage, pathname)) return false;
     throw new Error("storage unavailable", { cause: error });
   }
@@ -429,8 +444,28 @@ async function persistDigestInput(storage, stored, pathname, receiptHash) {
   return persist(storage, indexPath, `${canonical(index)}\n`);
 }
 
+async function countDigestInputs(storage, date) {
+  let count = 0;
+  let cursor;
+  do {
+    const page = await storage.list({
+      prefix: `${FEEDBACK_DIGEST_INPUT_PREFIX}${date}/`,
+      limit: 1000,
+      cursor,
+    });
+    count += page.blobs.length;
+    cursor = page.hasMore ? page.cursor : undefined;
+  } while (cursor !== undefined && count < FEEDBACK_PER_DAY);
+  return count;
+}
+
 export function createFeedbackHandler(
-  storage = { get: storageGet, head: storageHead, put: storagePut },
+  storage = {
+    get: storageGet,
+    head: storageHead,
+    list: storageList,
+    put: storagePut,
+  },
   options = {},
 ) {
   const sendDiscord = options.sendDiscord ?? createDiscordWebhookSender();
@@ -439,6 +474,15 @@ export function createFeedbackHandler(
   // The Node function server is long-lived, so the notification finishes
   // after the response without a platform hook.
   const waitUntil = options.waitUntil ?? (() => {});
+  const reserve = createWriteLimiter({
+    perHour: FEEDBACK_PER_HOUR,
+    perDay: FEEDBACK_PER_DAY,
+    countDay: (date) => countDigestInputs(storage, date),
+  });
+  const takeDiscord = createSlidingWindow({
+    limit: DISCORD_PER_HOUR,
+    windowMs: 60 * 60 * 1000,
+  });
   return async function spicetifyFeedbackHandler(request, response) {
     if (request.method === "OPTIONS") return sendEmpty(response, 204);
     if (request.method !== "POST") {
@@ -471,9 +515,10 @@ export function createFeedbackHandler(
     }
     const receiptHash = sha256(canonical(accepted));
     const pathname = `${FEEDBACK_BLOB_PREFIX}${receiptHash}.json`;
+    const receivedAt = now();
     const stored = {
       ...accepted,
-      received_at: new Date(now()).toISOString(),
+      received_at: new Date(receivedAt).toISOString(),
       canonical_payload_sha256: receiptHash,
     };
     if (!validateFeedbackStoredRecord(stored, pathname)) {
@@ -482,7 +527,8 @@ export function createFeedbackHandler(
     let created;
     let indexed;
     try {
-      created = await persist(storage, pathname, `${canonical(stored)}\n`);
+      created = await persist(storage, pathname, `${canonical(stored)}\n`, () =>
+        reserve(request, receivedAt));
       const persisted = created
         ? { document: stored }
         : await readPersisted(storage, pathname);
@@ -492,10 +538,14 @@ export function createFeedbackHandler(
         pathname,
         receiptHash,
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof RateLimitError) {
+        response.setHeader("Retry-After", String(error.retryAfter));
+        return send(response, 429, { error: "too many requests" });
+      }
       return send(response, 503, { error: "storage unavailable" });
     }
-    if (created || indexed) {
+    if ((created || indexed) && takeDiscord("discord", receivedAt).release) {
       const notification = (async () => {
         try {
           await sendDiscord(
