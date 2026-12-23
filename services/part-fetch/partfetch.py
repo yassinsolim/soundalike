@@ -20,10 +20,13 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import Future
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -73,7 +76,7 @@ def probe(path: Path) -> dict:
         raise ValueError("source contains no audio stream")
     duration = float(info["format"].get("duration", "nan"))
     if not math.isfinite(duration) or not 0 < duration <= MAX_TRACK_SECONDS:
-        raise ValueError("source must contain at most one hour of audio")
+        raise ValueError(f"source must contain at most {MAX_TRACK_SECONDS // 60} minutes of audio")
     return {"duration": duration, "sample_rate": int(audio["sample_rate"]), "channels": audio["channels"]}
 
 
@@ -121,29 +124,56 @@ def encode_part(source: Path, start: float, end: float, output: Path) -> dict:
     return {"source_audio": info, "output_audio": actual}
 
 
+_downloads: dict[Path, Future] = {}  # recordings being downloaded now, by their place in the cache
+_downloads_lock = threading.Lock()
+
+
 def cached_download(cache: Path, key: str, download) -> Path:
-    """One-hour cache of whole recordings; each new one is booked against a rolling hourly budget."""
+    """One-hour cache of whole recordings; each new one is booked against a rolling hourly budget. Requests for a
+    recording that is being downloaded wait for that download and share its outcome."""
     cache.mkdir(parents=True, exist_ok=True)
     now = time.time()
     for old in cache.glob("*.audio"):
-        if now - old.stat().st_mtime >= CACHE_SECONDS:
-            old.unlink(missing_ok=True)
+        try:
+            if now - old.stat().st_mtime >= CACHE_SECONDS:
+                old.unlink()
+        except FileNotFoundError:  # another request's clean-up was first
+            pass
     dest = cache / (hashlib.sha256(key.encode()).hexdigest() + ".audio")
-    if dest.exists():
+    with _downloads_lock:
+        if dest.exists():
+            return dest
+        fut = _downloads.get(dest)
+        owner = fut is None
+        if owner:
+            fut = _downloads[dest] = Future()
+    if not owner:
+        return fut.result()
+    try:
+        _book_download(cache, now)
+        with tempfile.TemporaryDirectory(prefix="download-", dir=cache) as tmp:
+            downloaded = download(Path(tmp))
+            probe(downloaded)
+            downloaded.touch()  # the cache's clock starts now, not at the download's own timestamps
+            downloaded.replace(dest)
+        fut.set_result(dest)
         return dest
-    with sqlite3.connect(cache / "budget.sqlite", timeout=30) as db:
+    except BaseException as exc:
+        fut.set_exception(exc)
+        raise
+    finally:
+        with _downloads_lock:
+            del _downloads[dest]
+
+
+def _book_download(cache: Path, now: float) -> None:
+    with closing(sqlite3.connect(cache / "budget.sqlite", timeout=30)) as connection, connection as db:
         db.execute("CREATE TABLE IF NOT EXISTS fetches (at REAL NOT NULL)")
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM fetches WHERE at <= ?", (now - 3600,))
         if db.execute("SELECT COUNT(*) FROM fetches").fetchone()[0] >= NEW_SOURCES_PER_HOUR:
             raise PartError(429, "too many new recordings fetched this hour, try again later")
         db.execute("INSERT INTO fetches VALUES (?)", (now,))
-    with tempfile.TemporaryDirectory(prefix="download-", dir=cache) as tmp:
-        downloaded = download(Path(tmp))
-        probe(downloaded)
-        downloaded.replace(dest)
-        dest.touch()  # the cache's clock starts now, not at the download's own timestamps
-    return dest
 
 
 class Navidrome:

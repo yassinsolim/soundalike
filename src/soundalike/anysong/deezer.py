@@ -17,6 +17,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import warnings
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -116,6 +117,8 @@ class Deezer:
         self.limiter = RateLimiter(rate_per_s)
         self.preview_limiter = RateLimiter(preview_rate_per_s)
         self.timeout = timeout
+        self._fetching: dict[int, Future] = {}
+        self._fetch_lock = threading.Lock()
 
     def _get(self, path: str, params: dict | None = None, retries: int = 4, language: str | None = None) -> dict:
         """``language``: an Accept-Language value; Deezer then names tracks and artists as it holds them for that
@@ -250,7 +253,28 @@ class Deezer:
         return self.cache_dir / f"{tid % 1000:03d}" / f"{tid}.mp3"
 
     def fetch_preview(self, track_id: int, meta: dict | None = None) -> Path | None:
-        """Download (once) the 30 s preview MP3 for a track; returns None if unavailable."""
+        """Download (once) the 30 s preview MP3 for a track; returns None if unavailable. Calls for a track that is
+        being downloaded wait for that download and share its outcome."""
+        tid = int(track_id)
+        with self._fetch_lock:
+            fut = self._fetching.get(tid)
+            owner = fut is None
+            if owner:
+                fut = self._fetching[tid] = Future()
+        if not owner:
+            return fut.result()
+        try:
+            path = self._download_preview(tid, meta)
+            fut.set_result(path)
+            return path
+        except BaseException as exc:
+            fut.set_exception(exc)
+            raise
+        finally:
+            with self._fetch_lock:
+                del self._fetching[tid]
+
+    def _download_preview(self, track_id: int, meta: dict | None) -> Path | None:
         path = self.preview_path(track_id)
         if path.exists() and path.stat().st_size > 10_000:
             return path
