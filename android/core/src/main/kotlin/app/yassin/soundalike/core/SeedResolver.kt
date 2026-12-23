@@ -17,11 +17,13 @@ class SeedResolver(private val http: Http) {
         val response = http.get(url, 10_000)
         (SharedLink.parse(response.finalUrl) as? SharedLink.SpotifyTrack)?.let { return it }
         // Branch.io pages sometimes stop at an HTML hop that embeds the target.
-        return SharedLink.find(response.body) as? SharedLink.SpotifyTrack
+        (SharedLink.find(response.body) as? SharedLink.SpotifyTrack)?.let { return it }
+        response.orThrowIfUnavailable()
+        return null
     }
 
     private suspend fun spotifySeed(link: SharedLink.SpotifyTrack): Seed {
-        val response = http.get("https://open.spotify.com/embed/track/${link.id}", 10_000)
+        val response = http.get("https://open.spotify.com/embed/track/${link.id}", 10_000).orThrowIfUnavailable()
         val meta = response.takeIf { it.status == 200 }?.let { parseSpotifyEmbed(it.body) }
             ?: throw SoundalikeError.SongNotIdentified()
         return Seed(
@@ -35,7 +37,7 @@ class SeedResolver(private val http: Http) {
             "https://itunes.apple.com/lookup",
             mapOf("id" to link.id, "country" to link.storefront, "entity" to "song"),
         )
-        val song = parseJsonObject(http.get(lookup, 10_000).body)?.objects("results")
+        val song = parseJsonObject(http.get(lookup, 10_000).orThrowIfUnavailable().body)?.objects("results")
             ?.firstOrNull { it.string("wrapperType") == "track" }
         val title = song?.string("trackName")
         val artist = song?.string("artistName")
@@ -53,7 +55,7 @@ class SeedResolver(private val http: Http) {
             "https://www.youtube.com/oembed",
             mapOf("format" to "json", "url" to "https://www.youtube.com/watch?v=${link.id}"),
         )
-        val response = http.get(oembed, 10_000)
+        val response = http.get(oembed, 10_000).orThrowIfUnavailable()
         val video = response.takeIf { it.status == 200 }?.let { parseJsonObject(it.body) }
         val name = video?.string("title")?.let { parseYouTubeTitle(it, video.string("author_name").orEmpty()) }
             ?: throw SoundalikeError.SongNotIdentified()

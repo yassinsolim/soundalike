@@ -56,12 +56,20 @@ def _channel(root: Path, name: str, problems: list[str]) -> tuple[np.ndarray | N
     except Exception as exc:  # noqa: BLE001
         problems.append(f"{path / 'meta.json'}: {'missing' if not (path / 'meta.json').exists() else exc}")
         return None, None
+    needed = ("model", "prep", "mode", "n", "windows", "dim", "proj_dim")
+    missing = [key for key in needed if key not in meta] if isinstance(meta, dict) else list(needed)
+    if missing:
+        problems.append(f"{path / 'meta.json'}: lacks {', '.join(missing)}")
+        return None, None
     built = built_channel(CHANNELS[name], meta)
     if built is None:
         problems.append(f"{path}: built for {(meta.get('model'), meta.get('prep'), meta.get('mode'))}, "
                         f"not the {name} channel")
         return None, None
     n, w, d, bits = meta["n"], meta["windows"], meta["dim"], meta.get("proj_bits", 16)
+    if bits not in (16, 8, 4):
+        problems.append(f"{path / 'meta.json'}: proj_bits {bits!r} is not 16, 8 or 4")
+        return None, None
     stored = meta["proj_dim"] // 2 if bits == 4 else meta["proj_dim"]
     want = {"ids.npy": ((n,), None), "full.npy": ((n, w, d), None), "norms.npy": ((n, w), None),
             "basis.npy": ((d, meta["proj_dim"]), None),
@@ -135,8 +143,8 @@ def check(root: Path | str, head: str = "h2", blend_head: str = "h4") -> tuple[l
     except Exception as exc:  # noqa: BLE001
         problems.append(f"{root / 'playlists' / 'cooc.npz'}: {exc}")
     if rows is not None and cf is not None and n is not None and (
-            cf.ndim != 2 or len(cf) != len(rows) or len(np.unique(rows)) != len(rows) or rows.min() < 0
-            or rows.max() >= n):
+            cf.ndim != 2 or not len(rows) or len(cf) != len(rows) or len(np.unique(rows)) != len(rows)
+            or rows.min() < 0 or rows.max() >= n):
         problems.append(f"playlists: {len(rows)} graph rows and vectors {tuple(cf.shape)} do not fit {n} songs")
 
     def table(file: str, load):
