@@ -102,9 +102,7 @@ class RelatedArtistGraph:
             # stem is like "dz_kendrick_lamar"
             a = _nkfd_casefold(stem[3:].replace("_", " "))  # strip "dz_"
             for rel in names:
-                b = _nkfd_casefold(rel)
-                if b:
-                    self._add_edge(a, b)
+                self._add_edge(a, _nkfd_casefold(rel))
 
         # Add manual pairs (bidirectional by construction)
         if use_manual:
@@ -119,13 +117,21 @@ class RelatedArtistGraph:
         self.n_edges = sum(len(v) for v in self._graph.values()) // 2
 
     def _add_edge(self, a: str, b: str) -> None:
+        # A name without any Latin letter folds to "": as a node it would relate all such artists to each other.
+        if not a or not b:
+            return
         self._graph.setdefault(a, set()).add(b)
         self._graph.setdefault(b, set()).add(a)
 
+    def _artist_key(self, artist: str) -> str:
+        """The graph's name for ``artist``: the whole credit when it is known ("Tyler, The Creator"), else its
+        first artist."""
+        name = _nkfd_casefold(artist).strip()
+        return name if name in self._graph else name.split(",")[0].strip()
+
     def related_set(self, artist: str) -> Set[str]:
         """Return the set of casefolded artists related to ``artist``."""
-        key = _nkfd_casefold(artist).split(",")[0].strip()
-        return self._graph.get(key, set())
+        return self._graph.get(self._artist_key(artist), set())
 
     def score_boost(
         self,
@@ -158,8 +164,7 @@ class RelatedArtistGraph:
 
         boosted = np.array(blended, dtype=np.float32)
         for i, a in enumerate(artists):
-            akey = _nkfd_casefold(str(a)).split(",")[0].strip()
-            if akey in related:
+            if self._artist_key(a) in related:
                 boosted[i] *= (1.0 + self.boost)
         return boosted
 
@@ -178,8 +183,7 @@ class RelatedArtistGraph:
             return np.ones(len(artists), dtype=np.float32)
         mask = np.ones(len(artists), dtype=np.float32)
         for i, a in enumerate(artists):
-            akey = _nkfd_casefold(str(a)).split(",")[0].strip()
-            if akey in related:
+            if self._artist_key(a) in related:
                 mask[i] = 1.0 + self.boost
         return mask
 
@@ -220,8 +224,7 @@ class RelatedArtistGraph:
         # Build binary related-mask
         rel_mask = np.zeros(len(artists), dtype=np.float32)
         for i, a in enumerate(artists):
-            akey = _nkfd_casefold(str(a)).split(",")[0].strip()
-            if akey in related:
+            if self._artist_key(a) in related:
                 rel_mask[i] = 1.0
 
         return ((1.0 - gamma) * blend_norm + gamma * rel_mask).astype(np.float32)

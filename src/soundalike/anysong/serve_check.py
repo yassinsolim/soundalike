@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> None:
                    help="channels whose quantized stage 1 runs as an fp16 GEMM, as served with api --half-stage1")
     p.add_argument("--out", required=True)
     args = p.parse_args(argv)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)  # before the long run, not after it
     previews = Path(args.previews)
     rng = random.Random(args.seed)
     report: dict = {"args": vars(args), "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
