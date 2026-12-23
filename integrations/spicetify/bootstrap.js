@@ -100,25 +100,32 @@
     return btoa(binary);
   }
 
-  function fetchWithTimeout(url, options, timeoutMs) {
+  // The time limit covers the body as well: a response that stalls halfway
+  // must still fall back to the last known good runtime.
+  async function fetchWithTimeout(url, options, timeoutMs, readBody) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    return fetch(url, { ...options, signal: controller.signal })
-      .finally(() => clearTimeout(timeout));
+    try {
+      return await readBody(await fetch(url, { ...options, signal: controller.signal }));
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   async function verifiedManifest() {
     if (!globalThis.crypto?.subtle) throw new Error("WebCrypto is unavailable.");
-    const response = await fetchWithTimeout(
+    const manifest = JSON.parse(await fetchWithTimeout(
       MANIFEST_URL,
       { cache: "no-store", redirect: "error" },
       MANIFEST_TIMEOUT_MS,
-    );
-    if (!response.ok) throw new Error(`Manifest request failed (${response.status}).`);
-    if (response.url && response.url !== MANIFEST_URL) {
-      throw new Error("Manifest URL redirected.");
-    }
-    const manifest = JSON.parse(await response.text());
+      (response) => {
+        if (!response.ok) throw new Error(`Manifest request failed (${response.status}).`);
+        if (response.url && response.url !== MANIFEST_URL) {
+          throw new Error("Manifest URL redirected.");
+        }
+        return response.text();
+      },
+    ));
     if (!manifest || typeof manifest !== "object" ||
       typeof manifest.signature !== "string" || !manifest.payload) {
       throw new Error("Manifest is malformed.");
@@ -176,15 +183,17 @@
     if (!globalThis.crypto?.subtle) {
       return injectRuntimeScript(candidate);
     }
-    const response = await fetchWithTimeout(
+    const body = new Uint8Array(await fetchWithTimeout(
       candidate.url,
       { cache: "no-store", redirect: "error" },
       RUNTIME_TIMEOUT_MS,
-    );
-    if (!response.ok || (response.url && response.url !== candidate.url)) {
-      throw new Error("Runtime request failed or redirected.");
-    }
-    const body = new Uint8Array(await response.arrayBuffer());
+      (response) => {
+        if (!response.ok || (response.url && response.url !== candidate.url)) {
+          throw new Error("Runtime request failed or redirected.");
+        }
+        return response.arrayBuffer();
+      },
+    ));
     const digest = await crypto.subtle.digest("SHA-256", body);
     const actual = Array.from(new Uint8Array(digest), (byte) =>
       byte.toString(16).padStart(2, "0"),
