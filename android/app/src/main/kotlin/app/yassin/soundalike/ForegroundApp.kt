@@ -6,6 +6,7 @@ import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Process
 import android.provider.Settings as SystemSettings
 
@@ -24,8 +25,11 @@ object ForegroundApp {
         return ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName) == AppOpsManager.MODE_ALLOWED
     }
 
-    fun accessSettingsIntent(context: Context): Intent =
-        Intent(SystemSettings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /** The system screen for usage access: Soundalike's own page, or before Android 10, which has none, the list of apps. */
+    fun accessSettingsIntent(context: Context): Intent = Intent(SystemSettings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) data = Uri.parse("package:${context.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
 
     /** The package of the activity resumed last; null when unknown. Reads only the events since the previous call. */
     fun current(context: Context): String? {
