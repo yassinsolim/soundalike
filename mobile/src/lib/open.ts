@@ -1,4 +1,4 @@
-import { Linking } from "react-native";
+import { Alert, Linking } from "react-native";
 
 import { searchUris } from "./spotify";
 
@@ -14,5 +14,9 @@ export async function openInSpotify(title: string, artist: string): Promise<void
       // Fall through to the next candidate.
     }
   }
-  await Linking.openURL(searchUris(title, artist)[1]);
+  try {
+    await Linking.openURL(searchUris(title, artist)[1]);
+  } catch {
+    Alert.alert("Could not open Spotify", "Install Spotify or a web browser, then try again.");
+  }
 }
