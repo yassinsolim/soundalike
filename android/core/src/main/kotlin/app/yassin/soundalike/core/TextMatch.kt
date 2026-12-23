@@ -13,9 +13,10 @@ object TextMatch {
     private val trailingExtra = Regex("""\s*[(\[][^)\]]*[)\]]\s*$|\s+-\s+[^-]*$""")
     private val artistSuffix = Regex("""\s+(feat\.?|ft\.?|featuring|x|and)\s+.*$""", RegexOption.IGNORE_CASE)
 
+    /** Letters and digits only; a name without any ("!!!", "÷") keeps its symbols, so two such names stay different. */
     fun normalize(value: String): String {
         val folded = marks.replace(Normalizer.normalize(value, Normalizer.Form.NFKD), "").lowercase()
-        return notAlphanumeric.replace(folded, " ").trim()
+        return notAlphanumeric.replace(folded, " ").trim().ifEmpty { folded.trim() }
     }
 
     fun coreTitle(value: String): String {

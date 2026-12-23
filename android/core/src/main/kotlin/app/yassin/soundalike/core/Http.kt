@@ -25,6 +25,13 @@ fun interface Http {
 
 suspend fun Http.get(url: String, timeoutMs: Int = 15_000): HttpResponse = get(url, timeoutMs, emptyMap())
 
+/** The response, unless it says nothing about what was asked for: rate limited (429) or a server failure (5xx). */
+internal fun HttpResponse.orThrowIfUnavailable(): HttpResponse = when {
+    status == 429 -> throw SoundalikeError.RateLimited(retryAfterSeconds)
+    status >= 500 -> throw SoundalikeError.Server(status)
+    else -> this
+}
+
 class UrlConnectionHttp(private val userAgent: String = "Soundalike-Android") : Http {
     override suspend fun get(url: String, timeoutMs: Int, headers: Map<String, String>): HttpResponse = coroutineScope {
         val connection = try {
