@@ -251,14 +251,20 @@ _SCENE_KEYWORDS: Dict[str, List[str]] = {
     "indie": ["indie", "folk", "acoustic", "singer-songwriter"],
     "shoegaze": ["shoegaze", "dreampop", "dream pop", "noise pop"],
     "hyperpop": ["hyperpop", "pc music", "digicore"],
-    "electronic": ["electronic", "edm", "techno", "house", "trance", "dubstep", "dnb",
+    "electronic": ["electronic", "electronica", "edm", "techno", "house", "trance", "dubstep", "dnb",
                    "drum and bass", "ambient"],
-    "metal": ["metal", "hardcore", "thrash", "doom", "death metal", "black metal"],
+    "metal": ["metal", "metalcore", "hardcore", "thrash", "doom", "death metal", "black metal"],
     "jazz": ["jazz", "bebop", "swing", "bossa nova"],
     "city_pop": ["city pop", "city-pop", "j-pop", "jpop", "shibuya-kei"],
     "kpop": ["k-pop", "kpop"],
     "latin": ["latin", "reggaeton", "cumbia", "salsa", "bachata", "corrido"],
-    "afrobeats": ["afrobeats", "afropop", "afro", "amapiano"],
+    "afrobeats": ["afrobeats", "afrobeat", "afropop", "afro", "amapiano"],
+}
+
+# Whole words only: "rap" is not a signal in "Therapy", nor "trap" in "Trapped".
+_SCENE_KEYWORD_RE: Dict[str, re.Pattern[str]] = {
+    scene: re.compile(rf"(?<!\w)(?:{'|'.join(map(re.escape, keywords))})(?!\w)")
+    for scene, keywords in _SCENE_KEYWORDS.items()
 }
 
 # Comprehensive curated artist→scene mapping.  This is the primary scene signal —
@@ -585,10 +591,9 @@ def infer_scene(title: str, artist: str) -> Optional[str]:
             return _ARTIST_SCENE[a_key]
     # 2. Keyword scan
     combined = f"{title} {artist}".lower()
-    for scene, keywords in _SCENE_KEYWORDS.items():
-        for kw in keywords:
-            if kw in combined:
-                return scene
+    for scene, pattern in _SCENE_KEYWORD_RE.items():
+        if pattern.search(combined):
+            return scene
     return None
 
 
@@ -597,13 +602,19 @@ def infer_scene(title: str, artist: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def _norm(s: str) -> str:
-    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode()
-    s = s.casefold()
-    for sep in (" feat. ", " feat ", " ft. ", " ft ", " featuring "):
-        i = s.find(sep)
-        if i > 0:
-            s = s[:i]
-    return " ".join(re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", s).split())
+    def reduced(text: str) -> str:
+        text = text.casefold()
+        for sep in (" feat. ", " feat ", " ft. ", " ft ", " featuring "):
+            i = text.find(sep)
+            if i > 0:
+                text = text[:i]
+        return " ".join(re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", text).split())
+
+    text = unicodedata.normalize("NFKD", str(s))
+    # A name with no Latin letters, or all in brackets, keeps its own characters: an empty string would match
+    # every song and every artist.
+    return (reduced(text.encode("ascii", "ignore").decode()) or reduced(text)
+            or " ".join(text.casefold().split()))
 
 
 def _find_in_index(
@@ -729,7 +740,7 @@ def _aggregate(results: List[EvalResult], method_name: str) -> EvalReport:
     def rec_frac(r: EvalResult, flags: List[bool]) -> float:
         if not r.recs:
             return 0.0
-        return safe_mean([float(f) for f in flags[:len(r.recs)]])
+        return safe_mean([float(f) for f in flags[:5]])
 
     coherence_per_seed = [safe_mean([float(f) for f in r.scene_coherent_flags[:5]])
                           for r in found]
