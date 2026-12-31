@@ -127,6 +127,11 @@ def _resolve_one(spec: Dict, manifest: Dict, cache: Path,
     if _download(_asset_url(manifest, name), cached, sha, progress):
         return cached
 
+    # A failed refresh must not discard a good copy we already downloaded.
+    if force and cached.exists() and (sha is None or _sha256(cached) == sha):
+        progress(f"  keeping the cached {name}.")
+        return cached
+
     # Fallback: any bundled copy, even if it predates the manifest (offline).
     b = _bundled(name)
     if b is not None:

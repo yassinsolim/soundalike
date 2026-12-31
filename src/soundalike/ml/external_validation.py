@@ -47,6 +47,12 @@ LB_ALGORITHM = (
 USER_AGENT = "soundalike-public-benchmark/1.0"
 
 
+def _artist_key(name: str) -> str:
+    # Symbol-only names ("!!!", "¥$") normalize to ""; without the fallback they
+    # would all count as the same artist.
+    return primary_artist(name) or name.casefold()
+
+
 def _musicbrainz_id(session: requests.Session, artist: str) -> Optional[str]:
     response = session.get(
         "https://musicbrainz.org/ws/2/artist/",
@@ -187,13 +193,13 @@ def run(
             continue
         for method in ("production_baseline", winner_method):
             ranked = ranker.rank(query_row, method, n=15)
-            artists = [primary_artist(str(recommender.artists[i])) for i in ranked]
+            artists = [_artist_key(str(recommender.artists[i])) for i in ranked]
             record["methods"][method] = {
                 "artists": artists,
                 "titles": [str(recommender.titles[i]) for i in ranked],
             }
             for source in ("listenbrainz", "deezer"):
-                relevant = {primary_artist(name) for name in row[source]}
+                relevant = {_artist_key(name) for name in row[source]}
                 if relevant:
                     overlap_score = float(np.mean([artist in relevant for artist in artists]))
                     record["methods"][method][f"{source}_overlap_at_15"] = overlap_score

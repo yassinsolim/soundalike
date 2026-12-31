@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import Dict, Optional
 
+from .._files import atomic_write
 from ..config import cache_dir
 from .features import AcousticFeatures
 
@@ -26,12 +27,13 @@ class FeatureStore:
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 self._cache = {k: AcousticFeatures.from_dict(v) for k, v in raw.items()}
-            except (ValueError, KeyError):
+            except (AttributeError, KeyError, TypeError, ValueError):
                 self._cache = {}
 
     def save(self) -> None:
         payload = {k: v.to_dict() for k, v in self._cache.items()}
-        self.path.write_text(json.dumps(payload), encoding="utf-8")
+        with atomic_write(self.path) as handle:
+            handle.write(json.dumps(payload).encode("utf-8"))
 
     @staticmethod
     def key(source: str, track_id) -> str:

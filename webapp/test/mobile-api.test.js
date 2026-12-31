@@ -498,6 +498,54 @@ test("failed or slow lookups degrade to search links and nulls", async () => {
   assert.equal(partial.body.results[0].apple_exact, false);
 });
 
+test("a lookup that outlives one answer's time budget serves the next answer", async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const slow = (answer) => async (url, options) => {
+    await Promise.race([gate, hang(options)]);
+    return answer(url);
+  };
+
+  // Deezer is slow.
+  const deezer = network({
+    "api.deezer.com": slow((url) => reply(deezerTrack(url.pathname.split("/").pop()))),
+  });
+  const { similarHandler } = service(deezer, { budgetMs: 150 });
+  const path = similarPath({ url: APPLE_LINK, k: "3", platform: "apple" });
+  const searches = (net) => net.calls.filter((url) => url.pathname === "/search").length;
+  const first = await call(similarHandler, path);
+  assert.equal(first.body.results[0].preview_url, null);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(searches(deezer), 0, "an answer that is over spends no iTunes calls");
+  const asked = deezer.count("api.deezer.com");
+  const second = call(similarHandler, path);
+  release();
+  assert.equal((await second).body.results.every((row) => row.preview_url === DEEZER_TRACK.preview), true);
+  assert.equal(deezer.count("api.deezer.com"), asked, "Deezer is not asked twice");
+
+  // iTunes Search is slow.
+  let answerSearch;
+  const searchGate = new Promise((resolve) => {
+    answerSearch = resolve;
+  });
+  const itunes = network({
+    "itunes.apple.com": async (url, options) => {
+      if (url.pathname === "/lookup") return reply(ITUNES_LOOKUP);
+      await Promise.race([searchGate, hang(options)]);
+      return reply(ITUNES_SEARCH);
+    },
+  });
+  const apple = service(itunes, { budgetMs: 150 }).similarHandler;
+  assert.equal((await call(apple, path)).body.results[0].apple_exact, false);
+  assert.equal(searches(itunes), 3);
+  const next = call(apple, path);
+  answerSearch();
+  assert.equal((await next).body.results[0].apple_exact, true);
+  assert.equal(searches(itunes), 3, "iTunes Search is not asked twice");
+});
+
 test("when Deezer cannot be asked, what is remembered about a song is still used", async () => {
   let clock = 1_000_000;
   let down = false;
@@ -661,6 +709,23 @@ test("with Spotify client credentials results carry exact track links", async ()
   assert.equal(answer.status, 200);
   assert.equal(answer.body.results.every((row) => !row.spotify_exact && row.spotify_url.includes("/search/")), true);
   assert.equal(rejected.count("api.spotify.com"), 0);
+});
+
+test("rows that need a Spotify token at the same time share one", async () => {
+  let tokens = 0;
+  const net = network({
+    "accounts.spotify.com": async () => {
+      tokens += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return reply({ access_token: `token-${tokens}`, expires_in: 3600 });
+    },
+    "api.spotify.com": () => reply({ tracks: { items: [] } }),
+  });
+  const { similarHandler } = service(net, { env: { SPOTIFY_CLIENT_ID: "client", SPOTIFY_CLIENT_SECRET: "secret" } });
+  const { status } = await call(similarHandler, similarPath({ url: APPLE_LINK, k: "3", platform: "spotify" }));
+  assert.equal(status, 200);
+  assert.ok(net.count("api.spotify.com") >= 3);
+  assert.equal(tokens, 1);
 });
 
 test("short links are followed only on Spotify's hosts", async () => {
@@ -875,6 +940,20 @@ test("a candidate that is not the song is dropped, and the link endpoint checks 
   const next = await call(similarHandler, similarPath({ url: SPOTIFY_LINK, k: "3" }));
   assert.equal(next.body.results[0].spotify_id, OOMPH_IDS[1]);
   assert.equal(next.body.results[1].spotify_id, null);
+});
+
+test("every candidate's embed page is asked for in English", async () => {
+  const languages = [];
+  const page = (url, options) => {
+    languages.push(options.headers["Accept-Language"]);
+    return reply(CANDIDATE_PAGES[url.pathname.split("/").pop()]);
+  };
+  const net = network(trackLookup({ [OOMPH_IDS[0]]: page, [OOMPH_IDS[1]]: page }));
+  await call(
+    service(net).linkHandler,
+    `/api/ratings?__soundalike_handler=mobile-link&deezer_id=${FIRST_ID}&platform=spotify`,
+  );
+  assert.deepEqual(languages, ["en", "en"]);
 });
 
 test("of several candidates the link endpoint picks the closest in length, and never another version", async () => {

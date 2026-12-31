@@ -327,14 +327,26 @@
   const onlyTracks = (uris) =>
     Array.isArray(uris) && uris.length === 1 && uris[0].includes(":track:");
 
+  // The body can stall after the headers arrive, so the timer runs until it is read.
   async function fetchWithTimeout(url, options, timeoutMs) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    let response;
     try {
-      return await fetch(url, { ...options, signal: controller.signal });
-    } finally {
+      response = await fetch(url, { ...options, signal: controller.signal });
+    } catch (error) {
       clearTimeout(timeout);
+      throw error;
     }
+    const readJson = response.json;
+    response.json = async () => {
+      try {
+        return await readJson.call(response);
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    return response;
   }
 
   function anonymousNonce() {
@@ -1650,10 +1662,18 @@
     return state.partsInfo || null;
   }
 
-  // The open picker's own limits: the preview's, or the whole song's (10 to 30 s).
+  // What the part service can cut from a song: 10 to 30 s, never longer than the song.
+  const songLimits = (total) => ({
+    total,
+    min: 10,
+    max: Math.min(30, Math.floor(total / PART_STEP_SECONDS) * PART_STEP_SECONDS),
+    offset: 0,
+  });
+
+  // The open picker's own limits: the preview's, or the whole song's.
   function draftLimits(state) {
     const draft = state?.partDraft;
-    return draft?.song ? { total: draft.total, min: 10, max: 30, offset: 0 } : partLimits(state);
+    return draft?.song ? songLimits(draft.total) : partLimits(state);
   }
 
   const songSpanLabel = (span) => `${clockText(span[0])}–${clockText(span[1])} of the song`;
@@ -1736,7 +1756,7 @@
     if (state.partDraft) {
       state.partDraft = null;
     } else if (state.songInfo) {
-      const whole = { total: state.songInfo.duration, min: 10, max: 30 };
+      const whole = songLimits(state.songInfo.duration);
       const from = state.song ? state.song[0] : (whole.total - 15) / 3;
       const [start, end] = fitSpan(from, state.song ? state.song[1] : from + 15, whole);
       state.partDraft = { start, end, song: true, total: whole.total };
@@ -1775,7 +1795,7 @@
       return;
     }
     state.songInfo = info;
-    const whole = { total: info.duration, min: 10, max: 30 };
+    const whole = songLimits(info.duration);
     const from = (info.duration - 15) / 3;
     const [start, end] = fitSpan(from, from + 15, whole);
     stopPartPlay(true);
@@ -2453,7 +2473,11 @@
     let score = 0;
     if (actualTitle === expectedTitle) {
       score += 4;
-    } else if (actualTitle.includes(expectedTitle) || expectedTitle.includes(actualTitle)) {
+    } else if (
+      actualTitle &&
+      (` ${actualTitle} `.includes(` ${expectedTitle} `) ||
+        ` ${expectedTitle} `.includes(` ${actualTitle} `))
+    ) {
       score += 2;
     }
     if (spotifyArtistMatchesExactly(track, result)) score += 4;
