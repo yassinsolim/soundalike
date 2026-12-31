@@ -13,6 +13,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 import requests
 
+from .._files import atomic_write
 from .collect import TrackEntry
 from .spectrogram import (
     SpectrogramConfig,
@@ -41,23 +42,26 @@ def precompute_spectrograms(
     available = 0
     tmp = spec_dir / "_tmp.mp3"
 
-    for i, entry in enumerate(entries):
-        out = _spec_path(spec_dir, entry.track_id)
-        if out.exists():
-            available += 1
-            continue
-        try:
-            resp = session.get(entry.preview_url, timeout=30)
-            resp.raise_for_status()
-            tmp.write_bytes(resp.content)
-            spec = log_mel_full(load_audio(tmp, cfg.sample_rate), cfg)
-            np.save(out, spec)
-            available += 1
-        except (requests.RequestException, ValueError, RuntimeError) as exc:
-            progress(f"  skip {entry.title}: {type(exc).__name__}")
-        if (i + 1) % 25 == 0:
-            progress(f"  prepared {i + 1}/{len(entries)} ({available} cached)")
-    tmp.unlink(missing_ok=True)
+    try:
+        for i, entry in enumerate(entries):
+            out = _spec_path(spec_dir, entry.track_id)
+            if out.exists():
+                available += 1
+                continue
+            try:
+                resp = session.get(entry.preview_url, timeout=30)
+                resp.raise_for_status()
+                tmp.write_bytes(resp.content)
+                spec = log_mel_full(load_audio(tmp, cfg.sample_rate), cfg)
+                with atomic_write(out) as handle:
+                    np.save(handle, spec)
+                available += 1
+            except (requests.RequestException, ValueError, RuntimeError) as exc:
+                progress(f"  skip {entry.title}: {type(exc).__name__}")
+            if (i + 1) % 25 == 0:
+                progress(f"  prepared {i + 1}/{len(entries)} ({available} cached)")
+    finally:
+        tmp.unlink(missing_ok=True)
     return available
 
 

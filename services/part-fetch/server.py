@@ -13,6 +13,7 @@ refused (404): a wrong recording would be matched as if it were the song.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import threading
 import time
@@ -31,8 +32,20 @@ SEED_MAX = 2**53
 PREFETCH_WAIT_S = 60  # how long a part waits for the search its song's info request started
 
 
+def client_key(address: str) -> str:
+    """Whom a request counts against, as in the engine: an IPv6 client is its /64 network, which one subscriber
+    usually controls whole, so its addresses do not each get a budget."""
+    try:
+        ip = ipaddress.ip_address(address.strip())
+    except ValueError:
+        return address
+    if ip.version == 4:
+        return str(ip)
+    return str(ip.ipv4_mapped or ipaddress.IPv6Network((ip, 64), strict=False))
+
+
 class Limiter:
-    """A token bucket per client address."""
+    """A token bucket per client (``client_key``)."""
 
     def __init__(self, per_min: float, burst: int, clock=time.monotonic):
         self.rate, self.burst, self.clock = per_min / 60.0, burst, clock
@@ -40,7 +53,7 @@ class Limiter:
         self.lock = threading.Lock()
 
     def allow(self, client: str) -> bool:
-        now = self.clock()
+        client, now = client_key(client), self.clock()
         with self.lock:
             tokens, at = self.buckets.get(client, (float(self.burst), now))
             tokens = min(float(self.burst), tokens + (now - at) * self.rate)
@@ -151,7 +164,10 @@ class Service:
         return track
 
     def part(self, query: str, client: str, forwarded_for: str | None = None) -> tuple[int, dict]:
-        params = urllib.parse.parse_qs(query, max_num_fields=12)
+        try:
+            params = urllib.parse.parse_qs(query, max_num_fields=12)
+        except ValueError:
+            raise PartError(400, "too many parameters") from None
         track_id = int(_number(params, "id", 1, SEED_MAX)) if "id" in params else None
         if track_id is None:
             raise PartError(400, "id must be a Deezer track id")
@@ -242,7 +258,10 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             status, body = 500, {"ok": False, "error": "internal error"}
         print(f"GET {PATH} -> {status}", flush=True)
-        self._send(status, body)
+        try:
+            self._send(status, body)
+        except ConnectionError:  # the listener left while the part was prepared
+            self.close_connection = True
 
 
 class Server(ThreadingHTTPServer):

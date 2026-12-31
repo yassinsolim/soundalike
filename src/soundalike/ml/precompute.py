@@ -58,6 +58,8 @@ def precompute_parallel(
     spec_dir = Path(spec_dir)
     spec_dir.mkdir(parents=True, exist_ok=True)
     workers = workers or max(1, (os.cpu_count() or 4) - 2)
+    if os.name == "nt":
+        workers = min(workers, 61)  # Windows can't wait on more; ProcessPoolExecutor raises above this
 
     tasks = [
         (e.track_id, e.preview_url, str(_spec_path(spec_dir, e.track_id)))

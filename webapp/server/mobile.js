@@ -359,6 +359,7 @@ export function createMobileService({
   const itunesBucket = createBucket(18, MINUTE, now);
   const embedBucket = createBucket(40, 10000, now);
   let spotifyToken = null;
+  let spotifyTokenPending = null;
   let spotifyPausedUntil = 0;
   let metadataPausedUntil = 0;
   let embedPausedUntil = 0;
@@ -382,7 +383,12 @@ export function createMobileService({
     return { status: response.status, ok: response.ok, body, headers: response.headers };
   }
 
-  /** Runs `load` once per key while it is in flight and keeps what it returns. */
+  /**
+   * Runs `load` once per key while it is in flight and keeps what it returns.
+   * Several answers can be waiting for one `load`, so it must run on its own
+   * clock and never on one request's signal; a request stops waiting with
+   * `unlessAborted`.
+   */
   async function cached(cache, key, load) {
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
@@ -399,6 +405,16 @@ export function createMobileService({
     })();
     cache.set(key, pending, MINUTE);
     return pending;
+  }
+
+  /** What `pending` gives, or a rejection as soon as `signal` aborts. `pending` itself runs on. */
+  function unlessAborted(pending, signal) {
+    return new Promise((resolve, reject) => {
+      const stop = () => reject(signal.reason);
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+      pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    });
   }
 
   // ---- Deezer -------------------------------------------------------------
@@ -429,11 +445,10 @@ export function createMobileService({
     const cacheKey = String(key);
     try {
       const hit = deezerTracks.get(cacheKey);
-      if (hit !== undefined) return await hit;
-      if (!deezerBucket.take(force)) return deezerFacts.get(cacheKey) ?? null;
-      return await cached(deezerTracks, cacheKey, async () => {
+      if (hit !== undefined) return await unlessAborted(Promise.resolve(hit), signal);
+      if (signal.aborted || !deezerBucket.take(force)) return deezerFacts.get(cacheKey) ?? null;
+      const lookup = cached(deezerTracks, cacheKey, async () => {
         const { ok, body } = await getJson(`https://api.deezer.com/track/${encodeURIComponent(cacheKey)}`, {
-          signal,
           timeoutMs: 4000,
         });
         if (ok && body?.error?.code === 800) return { value: "missing", ttlMs: HOUR };
@@ -442,6 +457,7 @@ export function createMobileService({
         deezerFacts.set(cacheKey, { ...row, preview: null, stale: true }, 7 * DAY);
         return { value: row, ttlMs: DEEZER_TTL_MS };
       });
+      return await unlessAborted(lookup, signal);
     } catch {
       return deezerFacts.get(cacheKey) ?? null;
     }
@@ -458,13 +474,13 @@ export function createMobileService({
     const key = `${storefront}:${deezerId}`;
     try {
       const hit = appleLinks.get(key);
-      if (hit !== undefined) return await hit;
-      if (!itunesBucket.take()) return undefined;
-      return await cached(appleLinks, key, async () => {
+      if (hit !== undefined) return await unlessAborted(Promise.resolve(hit), signal);
+      if (signal.aborted || !itunesBucket.take()) return undefined;
+      const lookup = cached(appleLinks, key, async () => {
         const term = `${wanted.artist} ${searchTitle(wanted.title)}`;
         const { ok, body } = await getJson(
           `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=10&country=${storefront}`,
-          { signal, timeoutMs: 4000 },
+          { timeoutMs: 4000 },
         );
         if (!ok || !Array.isArray(body?.results)) throw new Error("itunes");
         const rows = body.results
@@ -480,6 +496,7 @@ export function createMobileService({
           ? { value: best.url, ttlMs: LINK_HIT_TTL_MS }
           : { value: null, ttlMs: LINK_MISS_TTL_MS };
       });
+      return await unlessAborted(lookup, signal);
     } catch {
       return undefined;
     }
@@ -487,9 +504,17 @@ export function createMobileService({
 
   // ---- Spotify (only with client credentials) ------------------------------
 
-  async function spotifyAccessToken(signal) {
+  /** One token request at a time: every lookup that needs a token waits for the same one. */
+  function spotifyAccessToken() {
     if (!hasSpotifyCredentials || now() < spotifyPausedUntil) return null;
     if (spotifyToken && spotifyToken.expires > now()) return spotifyToken.value;
+    spotifyTokenPending ??= requestSpotifyToken().finally(() => {
+      spotifyTokenPending = null;
+    });
+    return spotifyTokenPending;
+  }
+
+  async function requestSpotifyToken() {
     try {
       const response = await fetchImpl("https://accounts.spotify.com/api/token", {
         method: "POST",
@@ -498,7 +523,7 @@ export function createMobileService({
           "Content-Type": "application/x-www-form-urlencoded",
         },
         body: "grant_type=client_credentials",
-        signal: withTimeout(signal, 4000),
+        signal: AbortSignal.timeout(4000),
       });
       const body = response.ok ? await response.json() : null;
       if (!text(body?.access_token)) {
@@ -513,11 +538,10 @@ export function createMobileService({
     }
   }
 
-  async function spotifyApi(path, signal) {
-    const token = await spotifyAccessToken(signal);
+  async function spotifyApi(path) {
+    const token = await spotifyAccessToken();
     if (!token) return null;
     const result = await getJson(`https://api.spotify.com/v1/${path}`, {
-      signal,
       timeoutMs: 4000,
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -526,7 +550,8 @@ export function createMobileService({
       spotifyPausedUntil = now() + (Number.isFinite(wait) && wait > 0 ? Math.min(wait, 3600) : 30) * 1000;
       return null;
     }
-    if (result.status === 401) spotifyToken = null;
+    // A late refusal of an old token says nothing about the one that replaced it.
+    if (result.status === 401 && spotifyToken?.value === token) spotifyToken = null;
     return result.ok ? result.body : null;
   }
 
@@ -536,13 +561,14 @@ export function createMobileService({
     const key = String(deezerId);
     try {
       const hit = spotifyLinks.get(key);
-      if (hit !== undefined) return await hit;
-      return await cached(spotifyLinks, key, async () => {
+      if (hit !== undefined) return await unlessAborted(Promise.resolve(hit), signal);
+      if (signal.aborted) return undefined;
+      const lookup = cached(spotifyLinks, key, async () => {
         const queries = [];
         if (wanted.isrc) queries.push(`isrc:${wanted.isrc}`);
         queries.push(`track:${searchTitle(wanted.title)} artist:${wanted.artist}`);
         for (const query of queries) {
-          const body = await spotifyApi(`search?type=track&limit=5&q=${encodeURIComponent(query)}`, signal);
+          const body = await spotifyApi(`search?type=track&limit=5&q=${encodeURIComponent(query)}`);
           if (!body) throw new Error("spotify");
           const rows = (Array.isArray(body.tracks?.items) ? body.tracks.items : [])
             .filter((item) => isSpotifyId(item?.id))
@@ -557,6 +583,7 @@ export function createMobileService({
         }
         return { value: null, ttlMs: LINK_MISS_TTL_MS };
       });
+      return await unlessAborted(lookup, signal);
     } catch {
       return undefined;
     }
@@ -657,7 +684,7 @@ export function createMobileService({
   }
 
   async function checkSpotifyCandidates(key, wanted, ids, count) {
-    const pages = await Promise.all(ids.slice(0, count).map(readEmbed));
+    const pages = await Promise.all(ids.slice(0, count).map((id) => readEmbed(id)));
     const wantedTitle = coreTitle(wanted.title);
     const wantedVersion = versionWords(wanted.title);
     let best = null;
@@ -740,7 +767,7 @@ export function createMobileService({
       let isrc = null;
       if (hasSpotifyCredentials) {
         try {
-          isrc = normalizeIsrc((await spotifyApi(`tracks/${id}`, signal))?.external_ids?.isrc);
+          isrc = normalizeIsrc((await spotifyApi(`tracks/${id}`))?.external_ids?.isrc);
         } catch {
           isrc = null;
         }

@@ -11,6 +11,7 @@ still leaves room to randomly crop a 256-frame window for augmentation.
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import Optional
@@ -55,15 +56,22 @@ def pack(
             rate = (i + 1) / (time.time() - t0)
             progress(f"  {i+1}/{len(have)}  ({rate:.0f}/s)")
 
+    if out_path.suffix != ".npz":  # np.savez appends it; the returned path must be the file that exists
+        out_path = out_path.with_name(out_path.name + ".npz")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        out_path,
-        X=X,
-        track_ids=np.array(track_ids),
-        genres=np.array(genres),
-        titles=np.array(titles),
-        artists=np.array(artists),
-    )
+    tmp = out_path.with_name(out_path.name + ".tmp.npz")
+    try:
+        np.savez(
+            tmp,
+            X=X,
+            track_ids=np.array(track_ids),
+            genres=np.array(genres),
+            titles=np.array(titles),
+            artists=np.array(artists),
+        )
+        os.replace(tmp, out_path)  # a full disk leaves the previous dataset alone
+    finally:
+        tmp.unlink(missing_ok=True)
     size_gb = out_path.stat().st_size / 1e9 if out_path.exists() else 0
     progress(f"Saved {X.shape} float16 ({size_gb:.1f} GB) in {(time.time()-t0)/60:.1f} min")
     return out_path

@@ -160,6 +160,7 @@ def test_language_decision_and_table_lookup(tmp_path):
              meta=np.asarray("{}"))
     table = LanguageTable.load(path, artist_names={1: "Artist A", 7: "Artist A", 9: "Artist B"})
     assert table.languages([1, 7, 9, 100]) == ["en", "en", "fr", "unknown"]
+    assert [table.language(tid) for tid in (0, 1, 5, 7, 9, 100)] == ["unknown", "en", "unknown", "en", "fr", "unknown"]
     assert table.artist_language("artist a") == "en"
     assert table.artist_language("Artist B") == "unknown"
     assert table.labelled(9) and not table.labelled(100)
@@ -1324,6 +1325,22 @@ def test_concurrent_requests_for_one_track_compute_once(tmp_path):
     assert sorted(r["cached"] for r in out) == [False, True, True, True]
 
 
+def test_a_request_that_arrives_as_the_first_one_finishes_does_not_compute_again(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META)
+    get, missed = svc.results.get, []
+
+    def miss_then_finish(key):
+        if missed:
+            return get(key)
+        missed.append(key)
+        svc.similar(1)  # the other request starts and finishes between this one's cache miss and its turn
+        return None
+
+    svc.results.get = miss_then_finish
+    assert svc.similar(1)["cached"] and len(svc.engine.calls) == 1
+    assert svc.served["cached"] == 1 and not svc._flight
+
+
 def test_search_cards_flag_catalog_tracks_and_cache(svc):
     r = svc.search("  one   more time ", limit=5)
     assert r["query"] == "one more time"
@@ -1412,6 +1429,44 @@ def test_a_failed_prefetch_leaves_the_click_to_report_the_error(tmp_path):
     with pytest.raises(api.ApiError) as err:
         svc.similar(99)
     assert err.value.status == 502
+
+
+def test_a_preview_in_use_is_not_reaped(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: now[0])
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.search("one more time")
+    _settled(svc)
+    decode = svc.engine.decode
+
+    def decode_during_a_reap(path):
+        now[0] += api.AnySong.PREFETCH_KEEP_SECONDS + 1
+        svc._reap_prefetched()
+        return decode(path)
+
+    svc.engine.decode = decode_during_a_reap
+    assert svc.similar(99)["query"]["source"] == "live"
+    assert not (tmp_path / "99.mp3").exists() and not svc._prefetched
+
+
+def test_a_click_that_overtakes_the_prefetch_leaves_the_song_free_to_be_fetched_ahead_again(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    fetch = svc.deezer.fetch_preview
+
+    def fetch_then_lose_to_a_click(tid, meta=None):
+        path = fetch(tid, meta)
+        svc.deezer.fetch_preview = fetch
+        svc.similar(tid)  # uses the file and deletes it before the prefetch notes that it arrived
+        return path
+
+    svc.deezer.fetch_preview = fetch_then_lose_to_a_click
+    svc.search("one more time")
+    _settled(svc)
+    assert not (tmp_path / "99.mp3").exists() and not svc._prefetched
+    svc.results = api.LRU(1)  # the answer has left the cache
+    svc.search("one more time")
+    _settled(svc)
+    assert (tmp_path / "99.mp3").exists()
 
 
 NEW_SONG = {99: {"id": 99, "title": "Brand New Song (Live)", "artist": {"name": "New Artist"},
@@ -2013,6 +2068,19 @@ def test_dissect_busy_and_concurrent_requests_for_one_song_dissect_once(tmp_path
         th.join(5)
     assert len(results) == 3 and len(dis.gpu_calls) == 1
     assert sorted(r["songs"][0]["source"] for r in results) == ["live", "live", "live"]
+
+
+def test_a_preview_two_requests_use_is_deleted_by_the_last_one(tmp_path, monkeypatch, stereo):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, dissector=FakeDissector())
+    decode = stemlib.decode_stereo
+
+    def decode_while_the_song_is_also_searched(path):
+        assert svc.similar(99)["query"]["source"] == "live"
+        return decode(path)  # the search is done with the file; this request is not
+
+    monkeypatch.setattr(stemlib, "decode_stereo", decode_while_the_song_is_also_searched)
+    assert svc.dissect(99)["songs"][0]["source"] == "live"
+    assert not (tmp_path / "99.mp3").exists()
 
 
 def test_http_dissect_route_charges_only_live_dissections(tmp_path, stereo):

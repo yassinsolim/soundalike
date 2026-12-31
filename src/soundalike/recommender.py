@@ -84,7 +84,8 @@ class ContentBasedRecommender:
 
         order = np.argsort(scores)[::-1]
         results: List[Recommendation] = []
-        seen_keys: Set[str] = set()
+        # A seed can be listed twice in the dataset; its other row is the same song.
+        seen_keys: Set[str] = {frame.at[i, "_dedup_key"] for i in exclude_indices}
         for idx in order:
             idx = int(idx)
             if idx in exclude_indices:

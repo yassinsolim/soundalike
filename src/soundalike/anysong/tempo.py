@@ -127,6 +127,7 @@ class Tracker:
 def build(ids: np.ndarray, previews: Path, tracker: Tracker, out: Path, batch: int = 64, workers: int = 8,
           log=print) -> dict:
     """Tempo table for ``ids`` from ``previews/<id % 1000:03d>/<id>.mp3``; unreadable previews get NaN."""
+    out.parent.mkdir(parents=True, exist_ok=True)
     bpm = np.full(len(ids), np.nan, np.float32)
     confidence = np.zeros(len(ids), np.float32)
     failed = 0

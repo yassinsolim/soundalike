@@ -447,11 +447,13 @@ def compatibility_components(
 def pacing_rerank_scores(
     acoustic: np.ndarray, components: Mapping[str, np.ndarray]
 ) -> np.ndarray:
-    expected = {"pacing", "tone", "dynamics", "instrument", "mood_theme", "genre"}
-    if set(components) != expected:
+    # A tuple, not a set: float addition is order-sensitive and set order follows PYTHONHASHSEED,
+    # so near-ties would rank differently from one run to the next.
+    names = ("pacing", "tone", "dynamics", "instrument", "mood_theme", "genre")
+    if set(components) != set(names):
         raise PacingEvalError("pacing component set drift")
     result = RERANK_WEIGHTS["acoustic"] * percentile_scores(acoustic)
-    for name in expected:
+    for name in names:
         result += RERANK_WEIGHTS[name] * percentile_scores(components[name])
     return result
 
