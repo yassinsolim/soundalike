@@ -147,6 +147,7 @@ webapp/
     ratings-v5.js     # archived V5 private ratings ingestion
   server/
     storage.js        # private create-only disk storage (SOUNDALIKE_STORAGE_DIR)
+    rate-limit.js     # write limits for feedback and the study inboxes
     ratings-v6.js     # active V6 development ratings ingestion
     spicetify-feedback.js # public-CORS extension feedback with private storage
     spicetify-feedback-digest.js # daily private Discord digest
@@ -294,6 +295,14 @@ The archived pacing study did not evaluate language.
    deduplication, and private storage are still not substitutes for a per-IP
    rate limit.
 
+   `server/rate-limit.js` adds a second limit inside the app, on new records
+   only: feedback accepts 10 an hour per network and 2,000 per UTC day, and
+   each study except the legacy `POST /api/ratings` accepts 20 an hour per
+   network and 200 per UTC day. A network is one IPv4 address or one IPv6
+   `/64`, taken from `Cf-Connecting-Ip`, so the app must stay reachable only
+   through the gateway. The counts live in memory; after a restart, only the
+   daily feedback count is restored from storage.
+
 ### Private Discord feedback notifications
 
 Soundalike can notify a private Discord channel after it stores a new extension
@@ -323,6 +332,8 @@ The daily digest contains totals, reason counts, and up to five Mixed or Off
 seed summaries. Neither message contains the optional note, anonymous nonces,
 displayed result list, credentials, or a private storage path. Discord mentions and
 link previews are disabled.
+At most 30 immediate messages are sent an hour. Later ratings are still stored
+and appear in the daily digest.
 
 Discord delivery is secondary to storage. If an immediate notification fails,
 the feedback response still succeeds because the validated private record is
