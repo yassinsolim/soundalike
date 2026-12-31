@@ -13,6 +13,9 @@ import { DEFAULT_ENGINE_URL } from "../server/mobile.js";
 
 const port = Number(process.argv[2] || 8799);
 const engine = String(process.env.SOUNDALIKE_ENGINE_URL || DEFAULT_ENGINE_URL).replace(/\/+$/, "");
+// A part of the whole song (GET /api/anysong/part) is answered by the part-fetch service (services/part-fetch);
+// point SOUNDALIKE_PART_URL at it, e.g. http://127.0.0.1:8791 (without it the route is a 404, as before).
+const partService = String(process.env.SOUNDALIKE_PART_URL || "").replace(/\/+$/, "");
 const site = JSON.parse(readFileSync(new URL("../site.json", import.meta.url), "utf8"));
 const rewrites = new Map(
   site.rewrites
@@ -23,6 +26,8 @@ const pages = new Map([
   ["/", ["../index.html", "text/html; charset=utf-8"]],
   ["/search.js", ["../search.js", "text/javascript; charset=utf-8"]],
   ["/clip-tap.js", ["../clip-tap.js", "text/javascript; charset=utf-8"]],
+  ["/vendor/lame/WasmMediaEncoder.min.js", ["../vendor/lame/WasmMediaEncoder.min.js", "text/javascript; charset=utf-8"]],
+  ["/vendor/lame/mp3.wasm", ["../vendor/lame/mp3.wasm", "application/wasm"]],
   ["/find", ["../find/index.html", "text/html; charset=utf-8"]],
   ["/find/", ["../find/index.html", "text/html; charset=utf-8"]],
 ]);
@@ -35,7 +40,13 @@ function sendJson(response, status, body) {
 }
 
 createServer(async (request, response) => {
-  const url = new URL(request.url, "http://localhost");
+  let url;
+  try {
+    url = new URL(request.url, "http://localhost");
+  } catch { // "//" and friends; thrown out of this async handler it would end the process
+    response.statusCode = 400;
+    return response.end("bad request");
+  }
   const destination = rewrites.get(url.pathname);
   if (destination) {
     const query = url.searchParams.toString();
@@ -55,6 +66,10 @@ createServer(async (request, response) => {
     return response.end(readFileSync(new URL(page[0], import.meta.url)));
   }
   try {
+    if (url.pathname === "/api/anysong/part" && partService) {
+      const answer = await fetch(`${partService}${url.pathname}${url.search}`);
+      return sendJson(response, answer.status, await answer.text());
+    }
     if (url.pathname.startsWith("/api/anysong/")) {
       // A clip of the listener's audio (POST /api/anysong/excerpt) goes on with its body.
       const chunks = [];

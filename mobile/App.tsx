@@ -100,8 +100,11 @@ function Soundalike() {
             ? `"${resolution.shared.title ?? "That song"}" is not in the Soundalike library yet.`
             : "That did not look like a Spotify song link."
         );
-      } catch {
-        if (!next.signal.aborted) setError("Could not read that shared link.");
+      } catch (caught) {
+        if (next.signal.aborted) return;
+        setError(
+          caught instanceof ApiError ? caught.message : "Could not read that shared link."
+        );
       } finally {
         if (!next.signal.aborted) setBusy(null);
       }

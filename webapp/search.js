@@ -14,7 +14,9 @@
   const ID_RE = /^[1-9][0-9]{0,15}$/;
   const suggestDelayMs = 220;
   const maxCacheEntries = 64;
-  const bestMatchesTimeoutMs = 30000;
+  // An excerpt can take about 45 s at worst (two engine waits of 20 s), so the
+  // page must wait longer than the 30 s a whole-song match needs.
+  const bestMatchesTimeoutMs = 60000;
   const bestMatchesRetries = 3;
   const bestMatchesPolicy = "main-consensus-v4";
   // Audio only asks for lists without the listener ranker (scene=0).
@@ -69,8 +71,13 @@
   const usualPreviewOffset = 48;
   const partIntro =
     "Soundalike hears a 30-second preview. Pick the part of it you care about.";
+  const partSongMissingIntro =
+    "We can't cut parts from this song's recording right now. Pick the part of the 30-second preview you care about.";
   const partTabsNote =
     "All three tabs follow the part. Listeners also play still starts from the whole song's listeners; only how close each song sounds follows the part.";
+  const unverifiedNote =
+    "Soundalike couldn't check this recording against the preview, so it is probably another master of the song, " +
+    "and the part may sit a little earlier or later than you picked.";
   const partPlaceNote =
     "Song times assume the preview sits where previews usually do; in a few songs it is elsewhere.";
   const partKeysNote =
@@ -84,8 +91,18 @@
   const clipDefaultSeconds = 15;
   const clipCaptureSeconds = [10, 20, 30];
   const clipFileLimitBytes = 400 * 1024 * 1024;
+  // Decoded audio is held in memory, so a file's length is gated too: about
+  // 0.6 GB for half an hour at 44.1 kHz stereo, and longer files are refused.
+  const clipFileMaxSeconds = 1800;
+  // The catalog's previews are MP3, 128 kbit/s, both channels, 44.1 kHz. The
+  // sound model hears that encode, so a clip goes through it before it is
+  // sent (LAME as WebAssembly, vendored under /vendor/lame).
+  const clipPassRate = 44100;
+  const clipPassKbps = 128;
+  const clipLameWasm = "/vendor/lame/mp3.wasm";
   const clipSourceLabels = {
     preview: "The 30-second preview",
+    song: "Any part of the whole song",
     tab: "Any part, from YouTube or another tab",
     file: "A file of the song",
   };
@@ -160,6 +177,7 @@
   let clipNode = null;
   let clipCapture = null;
   let clipContext = null;
+  let clipDecodeContext = null;
 
   class RequestError extends Error {
     // clip: the request sent a clip of the listener's own audio.
@@ -268,11 +286,25 @@
     input.removeAttribute("aria-activedescendant");
   }
 
+  // Says something in the list's place, for a search with nothing to pick.
+  function showNote(text) {
+    hideAc();
+    ac.innerHTML = `<div class="hint note" role="option" aria-disabled="true">${esc(text)}</div>`;
+    ac.style.display = "block";
+    input.setAttribute("aria-expanded", "true");
+  }
+
+  // Drops the pending search, so its answer can't reopen the list.
+  function cancelSuggestions() {
+    clearTimeout(timer);
+    timer = null;
+    requestSequence += 1;
+    enterQuery = null;
+    if (controller) controller.abort();
+    controller = null;
+  }
+
   function renderAc() {
-    if (!acItems.length) {
-      hideAc();
-      return;
-    }
     ac.innerHTML = acItems
       .map((song, index) => {
         const cover = safeImg(song.cover);
@@ -303,33 +335,39 @@
   }
 
   function show(items) {
+    if (!items.length) {
+      showNote("No songs found. Check the spelling, or add the artist.");
+      return;
+    }
     acItems = items;
     acSel = -1;
     renderAc();
   }
 
   async function requestSuggestions(value, query, sequence) {
+    timer = null;
     controller = new AbortController();
     const activeController = controller;
+    const isWanted = () =>
+      sequence === requestSequence &&
+      normalize(input.value) === query &&
+      document.activeElement === input;
     try {
       const response = await fetch(
         `/api/anysong/search?limit=8&q=${encodeURIComponent(value)}`,
         { signal: activeController.signal }
       );
-      if (!response.ok) throw new Error(`search returned ${response.status}`);
+      if (!response.ok) throw new RequestError(response.status, "");
       const body = await response.json();
       const items = (body.tracks || []).filter(item => ID_RE.test(String(item.id)));
       remember(query, items);
-      if (
-        sequence === requestSequence &&
-        normalize(input.value) === query &&
-        document.activeElement === input
-      ) {
-        show(items);
-      }
+      if (!isWanted()) return;
+      const first = enterQuery === query && items.find(song => song.has_preview);
+      if (first) pick(first);
+      else show(items);
     } catch (error) {
-      if (error.name !== "AbortError" && sequence === requestSequence) {
-        hideAc();
+      if (error.name !== "AbortError" && isWanted()) {
+        showNote(errorText(error instanceof RequestError ? error : new RequestError(0, "")));
       }
     } finally {
       if (controller === activeController) controller = null;
@@ -339,9 +377,7 @@
   function onType() {
     const value = input.value.trim();
     const query = normalize(value);
-    clearTimeout(timer);
-    requestSequence += 1;
-    if (controller) controller.abort();
+    cancelSuggestions();
 
     if (query.length < 2) {
       hideAc();
@@ -354,7 +390,9 @@
     }
 
     const immediate = cachedPrefix(query);
+    // Without a match the old list belongs to another query: Enter must not open it.
     if (immediate.length) show(immediate);
+    else hideAc();
     const sequence = requestSequence;
     timer = setTimeout(
       () => requestSuggestions(value, query, sequence),
@@ -363,26 +401,50 @@
   }
 
   function onKey(event) {
+    // The Enter and arrow keys of an input method (Japanese, Korean, Chinese)
+    // belong to it; Safari reports them with key code 229 only.
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       if (!acItems.length) return;
       event.preventDefault();
       const count = acItems.length;
-      acSel =
-        event.key === "ArrowDown" ? (acSel + 1) % count : (acSel - 1 + count) % count;
+      if (event.key === "ArrowDown") acSel = (acSel + 1) % count;
+      else acSel = acSel > 0 ? acSel - 1 : count - 1;
       renderAc();
     } else if (event.key === "Enter") {
       const item = acSel >= 0 ? acItems[acSel] : acItems.find(song => song.has_preview);
       if (item) {
         event.preventDefault();
         pick(item);
+      } else if (!acItems.length) {
+        searchNow();
       }
     } else if (event.key === "Escape") {
+      cancelSuggestions();
       hideAc();
     }
   }
 
+  // Enter before the suggestions are there: open the first one when they come.
+  function searchNow() {
+    const value = input.value.trim();
+    const query = normalize(value);
+    if (query.length < 2) return;
+    if (cache.has(query)) {
+      const first = cache.get(query).find(song => song.has_preview);
+      if (first) pick(first);
+      else show(cache.get(query));
+      return;
+    }
+    enterQuery = query;
+    if (controller) return;
+    clearTimeout(timer);
+    requestSuggestions(value, query, requestSequence);
+  }
+
   function pick(song) {
     if (!song || !song.has_preview || !ID_RE.test(String(song.id))) return;
+    cancelSuggestions();
     hideAc();
     input.value = `${song.title} — ${song.artist}`;
     input.blur();
@@ -542,7 +604,9 @@
         });
         try {
           body = await response.json();
-        } catch {}
+        } catch (error) {
+          if (error.name === "AbortError") throw error;
+        }
       } catch (error) {
         throw new RequestError(error.name === "AbortError" ? 504 : 0, "");
       } finally {
@@ -611,6 +675,12 @@
     const params = new URLSearchParams({ k: "20", lang: picked.lang });
     if (picked.seed.id) params.set("id", String(picked.seed.id));
     if (picked.audioOnly) params.set("scene", "0");
+    // A part of the whole song is cut by the server from its own recording; a clip is sent.
+    const span = picked.clip.span;
+    if (span) {
+      params.set("start", String(span[0]));
+      params.set("end", String(span[1]));
+    }
     for (let attempt = 0; ; attempt += 1) {
       const requestController = new AbortController();
       const timeout = window.setTimeout(
@@ -620,15 +690,19 @@
       let response;
       let body = {};
       try {
-        response = await fetch(`/api/anysong/excerpt?${params}`, {
-          method: "POST",
-          headers: { "Content-Type": "audio/wav" },
-          body: picked.clip.blob,
-          signal: requestController.signal,
-        });
+        response = await (span
+          ? fetch(`/api/anysong/part?${params}`, { signal: requestController.signal })
+          : fetch(`/api/anysong/excerpt?${params}`, {
+              method: "POST",
+              headers: { "Content-Type": "audio/wav" },
+              body: picked.clip.blob,
+              signal: requestController.signal,
+            }));
         try {
           body = await response.json();
-        } catch {}
+        } catch (error) {
+          if (error.name === "AbortError") throw error;
+        }
       } catch (error) {
         throw new RequestError(error.name === "AbortError" ? 504 : 0, "", true);
       } finally {
@@ -640,8 +714,8 @@
         continue;
       }
       if (!response.ok || !body.ok) {
-        // A server that stopped taking clips: the entry goes away.
-        if (response.status === 404 && !/track/.test(body.error || "")) noteClipAdvert(null, true);
+        // A server that stopped taking clips: the entry goes away (not for a song whose recording is missing).
+        if (!span && response.status === 404 && !/track/.test(body.error || "")) noteClipAdvert(null, true);
         throw new RequestError(response.status, body.error || "", true);
       }
       return body;
@@ -658,6 +732,9 @@
     const status = error.status;
     const message = error.message || "";
     const said = message ? `${message.charAt(0).toUpperCase()}${message.slice(1)}.` : "";
+    if (status === 404 && /recording|preview|length/.test(message)) {
+      return "We couldn't find a recording of this song to cut that part from. Try a file or a tab instead.";
+    }
     if (status === 404) {
       return /track/.test(message)
         ? "We couldn't find that song on Deezer."
@@ -675,21 +752,24 @@
 
   // A link that names only a title opens the first search hit with a preview.
   async function searchFirst(text) {
+    let response;
+    let body;
     try {
-      const response = await fetch(
+      response = await fetch(
         `/api/anysong/search?limit=8&q=${encodeURIComponent(text.slice(0, 200))}`
       );
-      const body = await response.json();
-      const song = (body.tracks || []).find(
-        item => item.has_preview && ID_RE.test(String(item.id))
-      );
-      if (!song) return null;
-      const id = Number(song.id);
-      cards.set(id, { id, title: song.title, artist: song.artist, cover: safeImg(song.cover) });
-      return id;
+      if (response.ok) body = await response.json();
     } catch {
-      return null;
+      throw new RequestError(0, "");
     }
+    if (!response.ok) throw new RequestError(response.status, "");
+    const song = (body.tracks || []).find(
+      item => item.has_preview && ID_RE.test(String(item.id))
+    );
+    if (!song) return null;
+    const id = Number(song.id);
+    cards.set(id, { id, title: song.title, artist: song.artist, cover: safeImg(song.cover) });
+    return id;
   }
 
   function errorText(error) {
@@ -741,7 +821,12 @@
     try {
       let id = target.id || null;
       if (!id && !target.artist) {
-        id = await searchFirst(target.title);
+        try {
+          id = await searchFirst(target.title);
+        } catch (error) {
+          if (isCurrent()) setState(esc(errorText(error)), "err");
+          return;
+        }
         if (!isCurrent()) return;
         if (!id) {
           setState(esc(`We couldn't find “${target.title}” on Deezer.`), "err");
@@ -1191,6 +1276,9 @@
   const audio = new Audio();
   audio.preload = "none";
   let playingId = null;
+  // Changes with every start and stop: a start that is still loading checks it,
+  // because the same song can be stopped and started again meanwhile.
+  let playSequence = 0;
   // While a part of the seed's preview plays: the second it stops at.
   let partEnd = null;
   // The open picker: {picked, limits, start, end, peaks}; the drag in progress.
@@ -1228,6 +1316,7 @@
   }
 
   function stopPreview() {
+    playSequence += 1;
     audio.pause();
     stopClipSound();
     playingId = null;
@@ -1241,10 +1330,11 @@
       return;
     }
     stopPreview();
+    const sequence = playSequence;
     playingId = id;
     button.textContent = "…";
     const preview = await fetchPreview(id);
-    if (playingId !== id) return;
+    if (sequence !== playSequence) return;
     try {
       if (!preview || !preview.preview) throw new Error("no preview");
       audio.src = preview.preview;
@@ -1252,7 +1342,7 @@
       await audio.play();
       syncPlaying();
     } catch {
-      if (playingId !== id) return;
+      if (sequence !== playSequence) return;
       playingId = null;
       syncPlaying();
       button.textContent = "✕";
@@ -1384,18 +1474,23 @@
     );
   }
 
-  // Where a part can come from: the preview, a file of the song, a tab.
+  // Where a part can come from: the whole song (cut by the server), a tab, a file of the song. The preview
+  // is a source only where the whole song is not; the whole song's panel falls back to it as well.
   function partSources(picked) {
     const clips = canDecodeAudio() ? clipLimits(picked) : null;
+    const song = Boolean(clips && picked.seed.id);
     return [
-      partLimits(picked) ? "preview" : "",
+      song ? "song" : "",
+      !song && partLimits(picked) ? "preview" : "",
       clips && canCaptureTab() ? "tab" : "",
       clips ? "file" : "",
     ].filter(Boolean);
   }
 
   const clipLabel = (source, start, end) =>
-    `${clock(start)}–${clock(end)} of your ${source === "file" ? "file" : "capture"}`;
+    `${clock(start)}–${clock(end)} of ${
+      source === "song" ? "the song" : `your ${source === "file" ? "file" : "capture"}`
+    }`;
 
   // The chip under the seed card while a part or a clip is matched, and the
   // button that opens the picker: shown only when the server's answer offers
@@ -1408,7 +1503,9 @@
     open.hidden = !sources.length;
     if (!sources.length) closePartPanel();
     const label = picked.clip
-      ? `your clip (${picked.clip.label})`
+      ? picked.clip.source === "song"
+        ? picked.clip.label
+        : `your clip (${picked.clip.label})`
       : picked.part
         ? spanLabel(picked, picked.part)
         : "";
@@ -1418,10 +1515,15 @@
       return;
     }
     const heard = picked.clip ? "" : heardText(picked);
+    // Cut from a recording that could not be checked against the preview: another master of the song, usually.
+    const unverified = picked.clip?.span && picked.body?.fetch?.verified === false;
     // Without a song there is no preview to go back to.
     const whole = Boolean(picked.seed.id);
     chip.innerHTML =
       `<span id="part-chip-text"${heard ? ` title="${esc(heard)}"` : ""}>Matching ${esc(label)}</span>` +
+      (unverified
+        ? ` <span id="part-chip-note" title="${esc(unverifiedNote)}">· unverified recording</span>`
+        : "") +
       ` · <button type="button" id="part-clear" title="${
         whole ? "Match the whole preview again" : "Clear your clip"
       }">${whole ? "whole preview" : "clear"}</button>`;
@@ -1460,7 +1562,7 @@
     panel.hidden = false;
     panelPick = picked;
     document.querySelector("#part-open")?.setAttribute("aria-expanded", "true");
-    const wanted = picked.clip ? picked.clip.source : "preview";
+    const wanted = picked.clip ? picked.clip.source : "";
     showSource(picked, sources.includes(wanted) ? wanted : sources[0]);
   }
 
@@ -1489,6 +1591,7 @@
     });
     const body = document.querySelector("#part-body");
     if (source === "preview") previewSource(picked, body);
+    else if (source === "song") songSource(picked, body);
     else if (source === "file") fileSource(picked, body);
     else tabSource(picked, body);
   }
@@ -1511,11 +1614,14 @@
   // The span's drag, keys, length buttons, Play, Apply and Cancel.
   function wirePicker(picked, body) {
     document.querySelector("#part-apply").onclick = () =>
-      partDraft.buffer
-        ? applyClip(picked)
-        : applyPart(picked, [partDraft.start, partDraft.end]);
+      partDraft.song
+        ? applySong(picked)
+        : partDraft.buffer
+          ? applyClip(picked)
+          : applyPart(picked, [partDraft.start, partDraft.end]);
     document.querySelector("#part-cancel").onclick = closePartPanel;
-    document.querySelector("#part-play").onclick = () => playPart(picked);
+    const play = document.querySelector("#part-play");
+    if (play) play.onclick = () => playPart(picked);
     body.querySelectorAll(".part-lengths button").forEach(button => {
       button.onclick = () =>
         moveDraft(partDraft.start, partDraft.start + Number(button.dataset.length));
@@ -1534,7 +1640,58 @@
     showDraft();
   }
 
-  function previewSource(picked, body) {
+  // Any part of the whole song, cut by the server from a recording it finds (the Spotify extension and the
+  // apps use the same route). The timeline is the song's length, which the server knows.
+  async function songSource(picked, body) {
+    body.innerHTML =
+      '<p class="part-intro"><span class="beta">New · beta</span> Pick any part of the whole song. ' +
+      "Soundalike finds a recording of it, checks it is the same recording as the preview, and matches that part.</p>" +
+      '<p class="clip-status" id="clip-status" role="status">Looking up the song…</p>' +
+      '<div class="part-controls"><button type="button" id="part-cancel">Cancel</button></div>';
+    document.querySelector("#part-cancel").onclick = closePartPanel;
+    let info = null;
+    try {
+      const response = await fetch(`/api/anysong/part?id=${encodeURIComponent(picked.seed.id)}&info=1`);
+      info = await response.json();
+      if (!response.ok || !info.ok) info = null;
+    } catch {
+      info = null;
+    }
+    if (document.querySelector("#part-body") !== body) return;
+    const clips = clipLimits(picked);
+    const total = info ? Math.floor(Number(info.duration)) : 0;
+    const min = Math.max(clips ? clips.min : 10, Math.ceil(Number(info && info.min_s) || 10));
+    if (!info || !clips || !(total >= min)) {
+      if (partLimits(picked)) previewSource(picked, body, partSongMissingIntro);
+      else clipSay(body, "We can't cut parts from this song's recording right now. Try a file or a tab instead.");
+      return;
+    }
+    const limits = {
+      total,
+      min,
+      max: Math.min(clips.max, Math.floor(Number(info.max_s) || 30), total),
+      step: 1,
+    };
+    const length = Math.min(limits.max, Math.max(limits.min, clipDefaultSeconds));
+    const [start, end] = fitSpan((total - length) / 3, (total - length) / 3 + length, limits);
+    partDraft = { picked, limits, start, end, peaks: null, source: "song", song: true };
+    const lengths = [];
+    for (let seconds = limits.min; seconds <= limits.max; seconds += partStepSeconds) {
+      lengths.push(seconds);
+    }
+    const ticks = [0, 1, 2, 3, 4].map(quarter => clock((quarter * total) / 4));
+    body.innerHTML =
+      '<p class="part-intro"><span class="beta">New · beta</span> This is the whole song. Drag the part to match.</p>' +
+      trackHtml("Part of the whole song to match", ticks) +
+      `<div class="part-controls">${lengthsHtml(lengths, "Length of the part")}` +
+      '<button type="button" class="save" id="part-apply">Apply</button>' +
+      '<button type="button" id="part-cancel">Cancel</button></div>' +
+      '<p class="clip-status" id="clip-status" role="status"></p>' +
+      `<p class="part-note">Soundalike fetches a recording to cut this part from; nothing is stored. ${esc(clipWhoNote(picked))} ${esc(partKeysNote)}</p>`;
+    wirePicker(picked, body);
+  }
+
+  function previewSource(picked, body, intro = partIntro) {
     const limits = partLimits(picked);
     const [start, end] = fitSpan(...(picked.part || partDefault), limits);
     partDraft = { picked, limits, start, end, peaks: null, source: "preview" };
@@ -1547,7 +1704,7 @@
     const ticks = [];
     for (let at = 0; at <= limits.total; at += 10) ticks.push(clock(base + at));
     body.innerHTML =
-      `<p class="part-intro"><span class="beta">New · beta</span> ${esc(partIntro)}</p>` +
+      `<p class="part-intro"><span class="beta">New · beta</span> ${esc(intro)}</p>` +
       trackHtml("Part of the preview to match", ticks) +
       `<div class="part-controls">${lengthsHtml(lengths, "Length of the part")}` +
       '<button type="button" id="part-play">▶ Play this part</button>' +
@@ -1567,6 +1724,20 @@
   function audioContext() {
     if (!clipContext) clipContext = new (window.AudioContext || window.webkitAudioContext)();
     return clipContext;
+  }
+
+  // Files decode at 44.1 kHz with both channels: the MP3 pass below needs the
+  // stereo and the treble. Where the constructor ignores the rate this falls
+  // back to the shared context.
+  function decodeContext() {
+    if (!clipDecodeContext) {
+      try {
+        clipDecodeContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: clipPassRate });
+      } catch {
+        clipDecodeContext = audioContext();
+      }
+    }
+    return clipDecodeContext;
   }
 
   // Says something in the open source's status line, unless the panel moved on.
@@ -1616,9 +1787,13 @@
     clipSay(body, "Opening the file…");
     let buffer;
     try {
-      buffer = await audioContext().decodeAudioData(await file.arrayBuffer());
+      buffer = await decodeContext().decodeAudioData(await file.arrayBuffer());
     } catch {
       clipSay(body, "Your browser could not read that file as audio. Try an MP3, M4A, FLAC or WAV.");
+      return;
+    }
+    if (buffer.duration > clipFileMaxSeconds) {
+      clipSay(body, `That file is too long to open here (${Math.round(buffer.duration / 60)} minutes).`);
       return;
     }
     if (document.querySelector("#part-body") === body) bufferPicker(picked, body, buffer, "file");
@@ -1664,24 +1839,72 @@
     document.querySelector("#clip-again").onclick = () => showSource(picked, source);
   }
 
-  // The span as a small file: one channel, 24 kHz, 16 bits, brought to full
-  // scale, because the sound model hears level and catalog songs sit there.
-  async function clipWav(buffer, start, end) {
-    const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    let rate = 24000;
-    let context;
-    try {
-      context = new Offline(1, Math.round((end - start) * rate), rate);
-    } catch {
-      // Older browsers only render at the usual rates.
-      rate = 44100;
-      context = new Offline(1, Math.round((end - start) * rate), rate);
-    }
+  // The span of a buffer, rendered to `channels` at `rate`.
+  function renderSpan(Offline, buffer, start, end, channels, rate) {
+    const context = new Offline(channels, Math.round((end - start) * rate), rate);
     const node = context.createBufferSource();
     node.buffer = buffer;
     node.connect(context.destination);
     node.start(0, start, end - start);
-    const data = (await context.startRendering()).getChannelData(0);
+    return context.startRendering();
+  }
+
+  let clipEncoder = null;
+
+  // The span as MP3 bytes: LAME, constant 128 kbit/s, both channels.
+  async function mp3Pass(left, right) {
+    if (!window.WasmMediaEncoder) throw new Error("encoder");
+    try {
+      if (!clipEncoder) clipEncoder = window.WasmMediaEncoder.createEncoder("audio/mpeg", clipLameWasm);
+      const encoder = await clipEncoder;
+      encoder.configure({ sampleRate: clipPassRate, channels: 2, bitrate: clipPassKbps });
+      const parts = [];
+      // The encoder's output is its own buffer: each piece is copied.
+      for (let at = 0; at < left.length; at += clipPassRate) {
+        parts.push(encoder.encode([left.subarray(at, at + clipPassRate), right.subarray(at, at + clipPassRate)]).slice());
+      }
+      parts.push(encoder.finalize().slice());
+      const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+      let at = 0;
+      for (const part of parts) {
+        bytes.set(part, at);
+        at += part.length;
+      }
+      return bytes;
+    } catch {
+      clipEncoder = null;
+      throw new Error("encoder");
+    }
+  }
+
+  // The span as a small file. It is encoded as the catalog was (MP3, 128
+  // kbit/s, both channels at full bandwidth) and decoded again; what is sent is
+  // that sound as one channel, 24 kHz, 16 bits, brought to full scale, because
+  // the sound model hears level and catalog songs sit there.
+  async function clipWav(buffer, start, end) {
+    const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const seconds = end - start;
+    const stereo = await renderSpan(Offline, buffer, start, end, 2, clipPassRate);
+    const clamp = data => data.map(sample => (sample > 1 ? 1 : sample < -1 ? -1 : sample));
+    const left = clamp(stereo.getChannelData(0));
+    const right = clamp(stereo.getChannelData(1));
+    let loudest = 0;
+    for (let index = 0; index < left.length; index += 1) {
+      loudest = Math.max(loudest, Math.abs(left[index]), Math.abs(right[index]));
+    }
+    if (loudest < 0.001) throw new Error("quiet");
+    const passed = await mp3Pass(left, right);
+    const heard = await decodeContext().decodeAudioData(passed.buffer);
+    let rate = 24000;
+    let mono;
+    try {
+      mono = await renderSpan(Offline, heard, 0, seconds, 1, rate);
+    } catch {
+      // Older browsers only render at the usual rates.
+      rate = 44100;
+      mono = await renderSpan(Offline, heard, 0, seconds, 1, rate);
+    }
+    const data = mono.getChannelData(0);
     let peak = 0;
     for (let index = 0; index < data.length; index += 1) {
       const level = Math.abs(data[index]);
@@ -1734,7 +1957,9 @@
       failed(
         error && error.message === "quiet"
           ? "That part is silent. Pick another part."
-          : "Your browser could not prepare that clip."
+          : error && error.message === "encoder"
+            ? "The audio encoder could not be loaded. Check your connection and try again."
+            : "Your browser could not prepare that clip."
       );
       return;
     }
@@ -1760,6 +1985,22 @@
       currentKey = targetKey({ id: picked.seed.id });
       writeHash(picked.seed.id, false, null);
     }
+    reloadBest(picked);
+  }
+
+  // Apply for a part of the whole song: nothing is cut here, the server cuts it from a recording it finds.
+  function applySong(picked) {
+    const draft = partDraft;
+    if (!draft || !draft.song || !picked.seed.id) return;
+    picked.clip = {
+      span: [draft.start, draft.end],
+      source: "song",
+      label: clipLabel("song", draft.start, draft.end),
+    };
+    picked.part = null;
+    closePartPanel();
+    currentKey = targetKey({ id: picked.seed.id });
+    writeHash(picked.seed.id, false, null);
     reloadBest(picked);
   }
 
@@ -1925,6 +2166,8 @@
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
         systemAudio: "include",
         selfBrowserSurface: "exclude",
+        // Preselect "Tabs": the capture wants the tab's sound, not a screen.
+        displaySurface: "browser",
       });
     } catch {
       clipSay(body, "Nothing was shared.");
@@ -1967,7 +2210,7 @@
       };
       tap.port.onmessage = event => {
         chunks.push(event.data);
-        got += event.data.length;
+        got += event.data[0].length;
         clipSay(body, `Capturing… ${Math.min(seconds, Math.floor(got / context.sampleRate))} of ${seconds} s`);
         if (got >= need) resolve();
       };
@@ -1990,17 +2233,21 @@
       clipSay(body, `Less than ${clips ? clips.min : 10} seconds were captured.`);
       return;
     }
-    const buffer = context.createBuffer(1, frames, context.sampleRate);
-    const data = buffer.getChannelData(0);
+    const buffer = context.createBuffer(2, frames, context.sampleRate);
     let at = 0;
     let energy = 0;
-    for (const chunk of chunks) {
-      const take = Math.min(chunk.length, frames - at);
+    for (const [left, right] of chunks) {
+      const take = Math.min(left.length, frames - at);
       if (take <= 0) break;
-      data.set(chunk.subarray(0, take), at);
+      buffer.getChannelData(0).set(left.subarray(0, take), at);
+      buffer.getChannelData(1).set(right.subarray(0, take), at);
       at += take;
     }
-    for (let index = 0; index < frames; index += 1) energy += data[index] * data[index];
+    for (let channel = 0; channel < 2; channel += 1) {
+      const data = buffer.getChannelData(channel);
+      for (let index = 0; index < frames; index += 1) energy += data[index] * data[index];
+    }
+    energy /= 2;
     // Quieter than -60 dB on average: nothing was playing, or no sound was shared.
     if (Math.sqrt(energy / frames) < 0.001) {
       clipSay(body, "Almost nothing was heard. Is the tab playing, and was “Also share tab audio” on?");
@@ -2061,7 +2308,7 @@
     if (!partDraft || !span) return;
     const { picked, limits, start, end } = partDraft;
     const label = `${
-      partDraft.buffer ? clipLabel(partDraft.source, start, end) : spanLabel(picked, [start, end])
+      partDraft.buffer || partDraft.song ? clipLabel(partDraft.source, start, end) : spanLabel(picked, [start, end])
     } · ${end - start} s`;
     span.style.left = `${(100 * start) / limits.total}%`;
     span.style.width = `${(100 * (end - start)) / limits.total}%`;
@@ -2073,7 +2320,7 @@
       button.setAttribute("aria-pressed", String(Number(button.dataset.length) === end - start));
     });
     const same =
-      !partDraft.buffer && picked.part && picked.part[0] === start && picked.part[1] === end;
+      !partDraft.buffer && !partDraft.song && picked.part && picked.part[0] === start && picked.part[1] === end;
     document.querySelector("#part-apply").disabled = Boolean(same);
     drawWave();
   }
@@ -2155,9 +2402,10 @@
     const { start, end } = partDraft;
     const button = document.querySelector("#part-play");
     stopPreview();
+    const sequence = playSequence;
     playingId = id;
     const preview = await fetchPreview(id);
-    if (playingId !== id) return;
+    if (sequence !== playSequence) return;
     try {
       if (!preview || !preview.preview) throw new Error("no preview");
       audio.src = preview.preview;
@@ -2166,7 +2414,7 @@
       await audio.play();
       syncPlaying();
     } catch {
-      if (playingId !== id) return;
+      if (sequence !== playSequence) return;
       stopPreview();
       if (button) button.textContent = "✕ No preview";
     }

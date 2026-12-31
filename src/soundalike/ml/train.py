@@ -52,6 +52,10 @@ def train(
     loader = DataLoader(
         dataset, batch_size=batch_size, shuffle=True, drop_last=True, num_workers=0
     )
+    if len(loader) == 0:  # drop_last: every epoch would be empty and the random encoder would be saved
+        raise ValueError(
+            f"{len(dataset)} trainable spectrograms do not fill one batch of {batch_size}; lower the batch size."
+        )
 
     device = _device()
     memory_format = torch.channels_last if device == "cuda" else torch.contiguous_format

@@ -13,6 +13,7 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.Toast
+import app.yassin.soundalike.core.ButtonPlace
 import kotlin.math.abs
 
 /**
@@ -58,6 +59,20 @@ object FloatingButton {
         view = null
     }
 
+    /** The screen was turned or resized: a visible button is placed again, so that it stays on the screen. */
+    fun screenChanged(context: Context) {
+        if (view == null) return
+        hide(context)
+        show(context.applicationContext)
+    }
+
+    private fun WindowManager.LayoutParams.place(context: Context, wantedX: Int, wantedY: Int) {
+        val screen = context.resources.displayMetrics
+        val (onScreenX, onScreenY) = ButtonPlace.onScreen(wantedX, wantedY, width, screen.widthPixels, screen.heightPixels)
+        x = onScreenX
+        y = onScreenY
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun show(context: Context) {
         val windows = context.getSystemService(WindowManager::class.java)
@@ -71,8 +86,7 @@ object FloatingButton {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            x = saved?.first ?: (8 * density).toInt()
-            y = saved?.second ?: 0
+            place(context, saved?.first ?: (8 * density).toInt(), saved?.second ?: 0)
         }
         val button = ImageView(context).apply {
             setImageResource(R.drawable.brand_circle)
@@ -105,18 +119,17 @@ object FloatingButton {
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
                     if (dragged || abs(dx) > slop || abs(dy) > slop) {
-                        if (view == null) return@setOnTouchListener true // hidden by the long press
+                        if (view !== button) return@setOnTouchListener true // hidden by the long press, or replaced
                         dragged = true
                         main.removeCallbacks(longPress)
-                        params.x = startX - dx.toInt() // gravity END: x grows leftwards
-                        params.y = startY + dy.toInt()
+                        params.place(context, startX - dx.toInt(), startY + dy.toInt()) // gravity END: x grows leftwards
                         windows.updateViewLayout(button, params)
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     main.removeCallbacks(longPress)
                     if (dragged) {
-                        if (view != null) context.app.settings.floatingPosition = params.x to params.y
+                        if (view === button) context.app.settings.floatingPosition = params.x to params.y
                     } else if (event.action == MotionEvent.ACTION_UP) {
                         context.startActivity(Surfaces.sheetIntent(context, "floating"))
                     }

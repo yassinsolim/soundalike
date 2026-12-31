@@ -91,15 +91,53 @@ class SoundalikeClient(
             429 -> throw SoundalikeError.RateLimited(response.retryAfterSeconds)
             else -> throw SoundalikeError.Server(response.status)
         }
-        val results = parseAnysong(response.body, seed)
+        return finish(parseAnysong(response.body, seed))
+    }
+
+    /** The engine names the recording it matched; Deezer has its cover and ISRC. */
+    private suspend fun finish(results: SoundalikeResults): SoundalikeResults {
         val deezer = DeezerCatalog(http)
-        // The engine names the recording it matched; Deezer has its cover and ISRC.
         val known = results.seed
         val matched = known.deezerId?.takeIf { known.artworkUrl == null || known.isrc == null }?.let { deezer.track(it) }
         return results.copy(
             seed = known.copy(isrc = known.isrc ?: matched?.isrc, artworkUrl = known.artworkUrl ?: matched?.artworkUrl),
             matches = deezer.enrich(results.matches),
         )
+    }
+
+    /**
+     * Matches to any part of the whole song (`part` in seconds of the song, 10 to 30 long): the server finds a
+     * recording, checks it is the preview's, cuts the part and has it matched. About 5 to 9 seconds.
+     */
+    suspend fun songPart(seed: Seed, deezerId: Long, part: Part, k: Int = 20): SoundalikeResults {
+        val url = urlWithQuery("$base/api/anysong/part", mapOf(
+            "id" to deezerId.toString(), "start" to part.start.toString(), "end" to part.end.toString(),
+            "k" to k.toString(), "lang" to language,
+        ))
+        var attempt = 0
+        while (true) {
+            val response = http.get(url, 60_000, headers)
+            when (response.status) {
+                200 -> return finish(parseAnysong(response.body, seed.copy(deezerId = deezerId)))
+                    .copy(songPart = part, part = null, unverified = parseJsonObject(response.body)?.obj("fetch")?.get("verified")?.toString() == "false")
+                503 -> if (attempt++ < 2) { kotlinx.coroutines.delay(1_500L * attempt); continue } else throw SoundalikeError.Server(503)
+                404 -> throw SoundalikeError.NoRecording()
+                429 -> throw SoundalikeError.RateLimited(response.retryAfterSeconds)
+                else -> throw SoundalikeError.Server(response.status)
+            }
+        }
+    }
+
+    /** The song's length in seconds from the part service; null when it cannot cut parts of this song. */
+    suspend fun songLength(deezerId: Long): Int? {
+        val response = try {
+            http.get(urlWithQuery("$base/api/anysong/part", mapOf("id" to deezerId.toString(), "info" to "1")), 15_000, headers)
+        } catch (error: SoundalikeError) {
+            return null
+        }
+        if (response.status != 200) return null
+        val root = parseJsonObject(response.body)?.takeIf { it["ok"]?.toString() == "true" } ?: return null
+        return root.long("duration")?.toInt()?.takeIf { it >= 20 }
     }
 
     /** A server without Match a part answers a `part=` with 400 or 404. */
@@ -127,7 +165,7 @@ class SoundalikeClient(
                     appleMusicUrl = row.string("apple_music_url"),
                     artworkUrl = row.string("artwork"), previewUrl = row.string("preview_url"),
                 )
-            }
+            }.distinctBy { it.id } // the list on screen is keyed by it; a second row with the same one would crash it
             if (matches.isEmpty()) throw SoundalikeError.NotInCatalog()
             return SoundalikeResults(
                 seed, matches, route = "mobile",
@@ -144,7 +182,7 @@ class SoundalikeClient(
                     artist = row.string("artist") ?: return@mapNotNull null,
                     match = row.long("match")?.toInt(), deezerId = row.long("id"),
                 )
-            }
+            }.distinctBy { it.id }
             if (matches.isEmpty()) throw SoundalikeError.NotInCatalog()
             val query = root.obj("query")
             // Keep the user's own spelling unless we had none.

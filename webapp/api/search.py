@@ -22,7 +22,8 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header(
             "Cache-Control",
-            "public, max-age=300, s-maxage=86400, stale-while-revalidate=604800",
+            "public, max-age=300, s-maxage=86400, stale-while-revalidate=604800"
+            if code == 200 else "no-store",
         )
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

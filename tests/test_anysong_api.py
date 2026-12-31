@@ -105,6 +105,9 @@ class FakeDeezer:
         path.write_bytes(self.preview)
         return path
 
+    def preview_path(self, tid):
+        return self.tmp_path / f"{tid}.mp3"
+
     def search(self, q, limit, language=None):
         self.searches += 1
         self.languages.append(language)
@@ -157,6 +160,7 @@ def test_language_decision_and_table_lookup(tmp_path):
              meta=np.asarray("{}"))
     table = LanguageTable.load(path, artist_names={1: "Artist A", 7: "Artist A", 9: "Artist B"})
     assert table.languages([1, 7, 9, 100]) == ["en", "en", "fr", "unknown"]
+    assert [table.language(tid) for tid in (0, 1, 5, 7, 9, 100)] == ["unknown", "en", "unknown", "en", "fr", "unknown"]
     assert table.artist_language("artist a") == "en"
     assert table.artist_language("Artist B") == "unknown"
     assert table.labelled(9) and not table.labelled(100)
@@ -1321,6 +1325,22 @@ def test_concurrent_requests_for_one_track_compute_once(tmp_path):
     assert sorted(r["cached"] for r in out) == [False, True, True, True]
 
 
+def test_a_request_that_arrives_as_the_first_one_finishes_does_not_compute_again(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META)
+    get, missed = svc.results.get, []
+
+    def miss_then_finish(key):
+        if missed:
+            return get(key)
+        missed.append(key)
+        svc.similar(1)  # the other request starts and finishes between this one's cache miss and its turn
+        return None
+
+    svc.results.get = miss_then_finish
+    assert svc.similar(1)["cached"] and len(svc.engine.calls) == 1
+    assert svc.served["cached"] == 1 and not svc._flight
+
+
 def test_search_cards_flag_catalog_tracks_and_cache(svc):
     r = svc.search("  one   more time ", limit=5)
     assert r["query"] == "one more time"
@@ -1346,6 +1366,107 @@ def test_search_upstream_failure(svc):
     with pytest.raises(api.ApiError) as err:
         svc.search("abc")
     assert err.value.status == 502
+
+
+def _settled(svc):
+    for _ in range(200):
+        if not svc._prefetching:
+            return
+        threading.Event().wait(0.01)
+    raise AssertionError("prefetch did not finish")
+
+
+def test_search_fetches_the_previews_a_click_would_need_and_the_click_uses_them(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.search("one more time")
+    _settled(svc)
+    # 99 is not in the catalog and has a preview; 5 is in the catalog (and has none): nothing to fetch.
+    assert (tmp_path / "99.mp3").exists() and not (tmp_path / "5.mp3").exists()
+    r = svc.similar(99)
+    assert r["query"]["source"] == "live" and svc.deezer.lookups == 0
+    assert not (tmp_path / "99.mp3").exists()  # used, so deleted like any scratch preview
+
+
+def test_prefetch_is_off_by_default_and_skips_songs_already_answered(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META)
+    svc.search("one more time")
+    assert not (tmp_path / "99.mp3").exists()
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.known.put(99, svc.deezer.tracks[99])
+    svc.results.put(99, {})  # the song's lists are in the cache: its preview is not needed
+    svc._prefetch([{"id": 99, "has_preview": True}])
+    assert not svc._prefetching and not (tmp_path / "99.mp3").exists()
+
+
+def test_a_preview_nobody_asked_for_is_deleted_but_a_kept_one_is_not(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: now[0])
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.search("one more time")
+    _settled(svc)
+    assert (tmp_path / "99.mp3").exists()
+    now[0] += api.AnySong.PREFETCH_KEEP_SECONDS - 1
+    svc._reap_prefetched()
+    assert (tmp_path / "99.mp3").exists()
+    now[0] += 2
+    svc._reap_prefetched()
+    assert not (tmp_path / "99.mp3").exists() and not svc._prefetched
+    kept = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3, keep_previews=True)
+    kept.search("one more time")
+    _settled(kept)
+    now[0] += 10_000
+    kept._reap_prefetched()
+    assert (tmp_path / "99.mp3").exists()
+
+
+def test_a_failed_prefetch_leaves_the_click_to_report_the_error(tmp_path):
+    deezer = FakeDeezer(tmp_path)
+    svc = api.AnySong(FakeEngine(), deezer, META, prefetch_previews=3)
+    deezer.fetch_preview = lambda tid, meta=None: (_ for _ in ()).throw(RuntimeError("cdn down"))
+    svc.search("one more time")
+    _settled(svc)
+    assert not svc._prefetched
+    with pytest.raises(api.ApiError) as err:
+        svc.similar(99)
+    assert err.value.status == 502
+
+
+def test_a_preview_in_use_is_not_reaped(tmp_path, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: now[0])
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    svc.search("one more time")
+    _settled(svc)
+    decode = svc.engine.decode
+
+    def decode_during_a_reap(path):
+        now[0] += api.AnySong.PREFETCH_KEEP_SECONDS + 1
+        svc._reap_prefetched()
+        return decode(path)
+
+    svc.engine.decode = decode_during_a_reap
+    assert svc.similar(99)["query"]["source"] == "live"
+    assert not (tmp_path / "99.mp3").exists() and not svc._prefetched
+
+
+def test_a_click_that_overtakes_the_prefetch_leaves_the_song_free_to_be_fetched_ahead_again(tmp_path):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, prefetch_previews=3)
+    fetch = svc.deezer.fetch_preview
+
+    def fetch_then_lose_to_a_click(tid, meta=None):
+        path = fetch(tid, meta)
+        svc.deezer.fetch_preview = fetch
+        svc.similar(tid)  # uses the file and deletes it before the prefetch notes that it arrived
+        return path
+
+    svc.deezer.fetch_preview = fetch_then_lose_to_a_click
+    svc.search("one more time")
+    _settled(svc)
+    assert not (tmp_path / "99.mp3").exists() and not svc._prefetched
+    svc.results = api.LRU(1)  # the answer has left the cache
+    svc.search("one more time")
+    _settled(svc)
+    assert (tmp_path / "99.mp3").exists()
 
 
 NEW_SONG = {99: {"id": 99, "title": "Brand New Song (Live)", "artist": {"name": "New Artist"},
@@ -1949,6 +2070,19 @@ def test_dissect_busy_and_concurrent_requests_for_one_song_dissect_once(tmp_path
     assert sorted(r["songs"][0]["source"] for r in results) == ["live", "live", "live"]
 
 
+def test_a_preview_two_requests_use_is_deleted_by_the_last_one(tmp_path, monkeypatch, stereo):
+    svc = api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, dissector=FakeDissector())
+    decode = stemlib.decode_stereo
+
+    def decode_while_the_song_is_also_searched(path):
+        assert svc.similar(99)["query"]["source"] == "live"
+        return decode(path)  # the search is done with the file; this request is not
+
+    monkeypatch.setattr(stemlib, "decode_stereo", decode_while_the_song_is_also_searched)
+    assert svc.dissect(99)["songs"][0]["source"] == "live"
+    assert not (tmp_path / "99.mp3").exists()
+
+
 def test_http_dissect_route_charges_only_live_dissections(tmp_path, stereo):
     store = stemlib.StemStore(_stem_table())
     srv = api.Server(("127.0.0.1", 0), api.AnySong(FakeEngine(), FakeDeezer(tmp_path), META, stems=store,
@@ -2486,6 +2620,8 @@ def test_consensus_body_is_computed_once_per_seed_from_the_searches_base_scores(
     (["--host-tables", "head"], "needs --blend-head"),
     (["--host-tables", "sonic"], "needs a built sonic index"),
     (["--consensus-windows", "stream"], "need --consensus-model"),
+    (["--resident-host-tables", "9"], "--resident-host-tables needs --host-tables or --consensus-windows stream"),
+    (["--resident-host-tables", "-1"], "cannot be negative"),
 ])
 def test_homelab_profile_flags_are_checked_before_anything_loads(tmp_path, capsys, flags, message):
     pytest.importorskip("torch")  # main imports it before it reads the flags
@@ -2499,6 +2635,18 @@ def test_health_names_the_tables_kept_in_host_memory(tmp_path):
     assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["host_tables"] == []
     engine.host_tables = ["samples", "sonic", "head"]
     assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["host_tables"] == ["samples", "sonic", "head"]
+
+
+def test_health_reports_the_resident_host_tables_when_the_mode_is_on(tmp_path):
+    engine = FakeEngine()
+    assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["resident_host_tables"] is None
+
+    class Record:  # what serve.resident_host_tables returns
+        def info(self):
+            return {"budget_gb": 9.0, "gb": 8.52, "tables": [{"table": "sonic/full.npy"}], "streamed": []}
+
+    engine.resident = Record()
+    assert api.AnySong(engine, FakeDeezer(tmp_path), META).health()["resident_host_tables"]["gb"] == 8.52
 
 
 # ---------------------------------------------------------------- a part of the preview, and excerpts of own audio
@@ -2997,6 +3145,50 @@ def test_excerpt_upload_that_stalls_or_has_no_length_is_dropped(excerpt_server, 
     svc = excerpt_server.service
     assert svc.engine.calls == [] and svc.health()["excerpt"]["refused"] == {408: 1, 411: 1}
     assert post(excerpt_server, "/api/anysong/excerpt", _wav(12))[0] == 200  # the turn was given back
+
+
+@pytest.mark.parametrize("path,size,status", [
+    ("/api/anysong/excerpt", 8 * 2**20, 413),      # over the limit: refused before a byte of the body is read
+    ("/api/anysong/excerpt?k=0", 8 * 2**20, 400),  # within the limit, refused on its parameters
+    ("/api/anysong/similar", 8 * 2**20, 404),      # nothing else takes a body
+    ("/api/anysong/excerpt", None, 411),           # chunked: a body of unknown length
+])
+def test_a_refused_body_that_is_not_read_ends_with_the_answer_not_a_reset(excerpt_server, path, size, status):
+    """A refused body over ``POST_SKIM_BYTES`` (or a chunked one) is not read. Closed at once, the system answers the
+    unread data with a reset, and a proxy that is still sending the body can lose the answer (Caddy gave 502 or an
+    empty reply about half the time). The answer must come with a clean end, and the upload must not be cut off."""
+    import socket
+
+    excerpt_server.service.excerpt_max_bytes = 12 * 2**20 if status == 400 else 600_000
+    head = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\n"
+    if size is None:
+        head += "Transfer-Encoding: chunked\r\n"
+        body = b"10000\r\n" + b"\0" * 65536 + b"\r\n"
+        body = body * 128 + b"0\r\n\r\n"  # 8 MiB in chunks of 64 KiB
+    else:
+        head += f"Content-Length: {size}\r\n"
+        body = b"\0" * size
+    sent = []
+    with socket.create_connection(("127.0.0.1", excerpt_server.server_address[1]), timeout=5) as sock:
+        sock.sendall((head + "\r\n").encode())
+
+        def upload():  # as a proxy does: the body goes on while the answer comes back
+            try:
+                sock.sendall(body)
+                sent.append(True)
+            except OSError:
+                sent.append(False)
+
+        writer = threading.Thread(target=upload)
+        writer.start()
+        answer = b""
+        while chunk := sock.recv(65536):  # a reset ends this with ConnectionResetError
+            answer += chunk
+        writer.join(5)
+    head, _, payload = answer.decode().partition("\r\n\r\n")
+    assert f" {status} " in head.splitlines()[0] and "Connection: close" in head
+    assert json.loads(payload)["ok"] is False
+    assert sent == [True]  # the rest of the body was read, not reset
 
 
 def test_excerpt_requests_leave_no_names_in_the_log(excerpt_server, capsys):

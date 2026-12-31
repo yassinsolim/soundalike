@@ -533,8 +533,10 @@ const TRACKS = [
 const LEGACY_APIS = ["/api/search", "/api/recommend", "/api/stats", "/api/spicetify_recommend"];
 
 // excerpt: answers POST /api/anysong/excerpt, (query parameters, request) -> response.
+// find: answers /api/anysong/search in place of `tracks`; preview: answers /api/preview.
 function loadMain({
-  hash = "", search = "", storage, local, body = mainBestBody, best, tracks = TRACKS, globals, excerpt,
+  hash = "", search = "", storage, local, body = mainBestBody, best, tracks = TRACKS, globals, excerpt, part,
+  find, preview,
 } = {}) {
   return loadPage(mainHtml, [inlineScript(mainHtml), searchJs], {
     path: "/",
@@ -556,8 +558,12 @@ function loadMain({
           }));
       }
       if (url.pathname === "/api/anysong/excerpt" && excerpt) return excerpt(url.searchParams, init);
-      if (url.pathname === "/api/anysong/search") return json(200, { tracks });
+      if (url.pathname === "/api/anysong/part" && part) return part(url.searchParams, init);
+      if (url.pathname === "/api/anysong/search") {
+        return find ? find(url.searchParams, init) : json(200, { tracks });
+      }
       if (url.pathname === "/api/preview") {
+        if (preview) return preview(url.searchParams);
         return json(200, { ok: true, preview: PREVIEW, cover: COVER });
       }
       return json(404, { ok: false });
@@ -565,8 +571,8 @@ function loadMain({
   });
 }
 
-const loadAnysong = ({ hash = `#id=${AMANGA_ID}`, search = "", body = anysongBody, local } = {}) =>
-  loadMain({ hash, search, body, local });
+const loadAnysong = ({ hash = `#id=${AMANGA_ID}`, search = "", body = anysongBody, local, preview } = {}) =>
+  loadMain({ hash, search, body, local, preview });
 const shown = (page) => page.document.querySelector("#matches li.row");
 const selected = (page, key) =>
   page.document.querySelector(`#tab-${key}`).getAttribute("aria-selected");
@@ -619,7 +625,8 @@ test("home page has one any-song search bar and no library promo or size line", 
     page.document.querySelectorAll(".promos a").map((link) => link.getAttribute("href")),
     [
       "https://github.com/yassinsolim/soundalike/tree/main/integrations/spicetify",
-      "https://testflight.apple.com/join/ug22f7Jg",
+      "https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407",
+      "https://github.com/yassinsolim/soundalike/releases/tag/android-v2.2.0",
       "/evaluate",
     ],
   );
@@ -696,6 +703,93 @@ test("arrow keys wrap through suggestions and Enter picks one with a preview", a
     page.requests.filter((url) => url.startsWith("/api/anysong/search")).length,
     1,
   );
+});
+
+// A page whose searches are answered by hand: answers[query](response).
+function loadTyping() {
+  const answers = {};
+  const page = loadMain({
+    find: (params, init) => new Promise((resolve, reject) => {
+      answers[params.get("q")] = resolve;
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }),
+  });
+  const input = page.document.querySelector("#q");
+  const type = (value) => {
+    input.focus();
+    input.value = value;
+    input.dispatch("input");
+  };
+  const key = (name, extra) => input.dispatch("keydown", { key: name, ...extra });
+  const options = () => page.document.querySelectorAll("#ac .opt").length;
+  const open = () => input.getAttribute("aria-expanded") === "true";
+  return { page, answers, input, type, key, options, open };
+}
+const songs = (...ids) => json(200, {
+  tracks: ids.map((id) => ({ ...TRACKS[0], id, title: `Song ${id}` })),
+});
+
+test("Enter opens the first hit of what is typed now, never of the query before it", async () => {
+  const { page, answers, type, key, options, open } = loadTyping();
+  type("abba");
+  await waitFor(() => answers.abba);
+  answers.abba(songs(11, 12));
+  await waitFor(() => options() === 2);
+
+  type("queen");
+  assert.equal(open(), false, "the older query's songs are gone");
+  key("Enter");
+  assert.equal(page.hash, "");
+  assert.ok(answers.queen, "Enter does not wait for the typing delay");
+  answers.queen(songs(21, 22));
+  await waitFor(() => page.similar().length);
+  assert.equal(page.similar()[0].get("id"), "21");
+  assert.equal(page.requests.filter((url) => url.includes("q=queen")).length, 1);
+});
+
+test("arrow up starts at the last suggestion, and an input method keeps its own keys", async () => {
+  const { page, answers, input, type, key, options } = loadTyping();
+  type("abba");
+  await waitFor(() => answers.abba);
+  answers.abba(songs(11, 12, 13));
+  await waitFor(() => options() === 3);
+
+  key("Enter", { isComposing: true });
+  key("Enter", { keyCode: 229 });
+  key("ArrowDown", { isComposing: true });
+  assert.equal(page.hash, "");
+  assert.equal(input.getAttribute("aria-activedescendant"), null);
+  key("ArrowUp");
+  assert.equal(input.getAttribute("aria-activedescendant"), "ac-2");
+  key("ArrowUp");
+  assert.equal(input.getAttribute("aria-activedescendant"), "ac-1");
+});
+
+test("Escape also drops the search that is still running", async () => {
+  const { page, answers, type, key, open } = loadTyping();
+  type("abba");
+  await waitFor(() => answers.abba);
+  key("Escape");
+  answers.abba(songs(11));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(open(), false);
+  assert.equal(page.hash, "");
+});
+
+test("a search that finds nothing or fails says so", async () => {
+  const { page, answers, type } = loadTyping();
+  type("zzzz");
+  await waitFor(() => answers.zzzz);
+  answers.zzzz(songs());
+  await waitFor(() => /No songs found/.test(page.text("#ac")));
+  type("abba");
+  await waitFor(() => answers.abba);
+  answers.abba(json(429, { ok: false }));
+  await waitFor(() => /a bit fast/.test(page.text("#ac")));
+
+  // A link that names only a title: a failed search is not a missing song.
+  const link = loadMain({ hash: "#s=Redbone", find: () => json(502, { ok: false }) });
+  await waitFor(() => /Deezer didn't respond/.test(link.text("#out")));
 });
 
 test("the /anysong stub forwards old links to the home page", () => {
@@ -1546,6 +1640,83 @@ test("previews play from the seed card and from each match", async () => {
   assert.equal(rowButton.textContent, "▶");
 });
 
+test("a preview stopped and started again while it loads plays once and shows as playing", async () => {
+  const answers = [];
+  const page = loadAnysong({ preview: () => new Promise((resolve) => answers.push(resolve)) });
+  await waitFor(() => shown(page));
+  const [audio] = page.audios;
+  // As in a browser, a second start makes the first play() fail.
+  let abort = null;
+  let plays = 0;
+  audio.play = () => {
+    plays += 1;
+    abort?.(new DOMException("interrupted", "AbortError"));
+    return new Promise((resolve, reject) => {
+      abort = reject;
+      setTimeout(() => { audio.paused = false; resolve(); }, 10);
+    });
+  };
+  const button = page.document.querySelector("#matches .pv");
+  answers.length = 0;
+  button.click();
+  button.click();
+  button.click();
+  await waitFor(() => answers.length === 2);
+  answers.forEach((reply) => reply(json(200, { ok: true, preview: PREVIEW, cover: COVER })));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(plays, 1);
+  assert.equal(button.textContent, "⏸");
+});
+
+test("Copy list goes back to its own name after two quick presses", async () => {
+  const timers = [];
+  const page = loadAnysong();
+  await waitFor(() => shown(page));
+  page.context.navigator.clipboard = { writeText: async () => {} };
+  page.context.setTimeout = (run) => timers.push(run);
+  page.context.clearTimeout = (id) => { if (id) timers[id - 1] = () => {}; };
+  const copy = page.document.querySelector("#copy");
+  const label = copy.textContent;
+  for (let press = 1; press <= 2; press += 1) {
+    copy.click();
+    await waitFor(() => timers.length === press);
+  }
+  assert.match(copy.textContent, /^✓ Copied/);
+  timers.forEach((run) => run());
+  assert.equal(copy.textContent, label);
+});
+
+test("Save names the playlist after the list it saves and reports a refused one", async () => {
+  const page = loadAnysong();
+  await waitFor(() => shown(page));
+  vm.runInContext('token = "t"', page.context);
+  const save = page.document.querySelector("#save");
+  const created = [];
+  let addStatus = 201;
+  page.context.open = () => {};
+  page.context.fetch = async (url, init) => {
+    if (url.endsWith("/v1/me")) return json(200, { id: "me" });
+    if (url.includes("/v1/search")) {
+      // The listener opens another song while the list is being looked up.
+      vm.runInContext('lastSeed = { title: "Other" }', page.context);
+      return json(200, { tracks: { items: [{ uri: "spotify:track:1" }] } });
+    }
+    if (url.endsWith("/playlists")) {
+      created.push(JSON.parse(init.body).name);
+      return json(201, { id: "p" });
+    }
+    return json(addStatus, {});
+  };
+  save.click();
+  await waitFor(() => /Saved \d+ songs/.test(save.textContent));
+  assert.deepEqual(created, ["soundalike · Amanga"]);
+
+  addStatus = 500;
+  save.disabled = false;
+  save.click();
+  await waitFor(() => save.textContent === "✕ save failed");
+});
+
 test("Copy list, Share, Open in Spotify and Save use the list on screen", async () => {
   const page = loadAnysong();
   await waitFor(() => shown(page));
@@ -1645,10 +1816,13 @@ const CLIP_ADVERT_KEY = "soundalike:excerpt:v1";
 const CLIP_RATE = 8000;
 
 // WebAudio as far as the page uses it: every file decodes to `seconds` of a
-// steady level of 0.25, and every render is kept in `rendered`.
-function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false } = {}) {
+// steady level of 0.25, and every render is kept in `rendered`. The MP3
+// encoder (LAME as WebAssembly, loaded by index.html in a page) is a fake that
+// keeps what it is configured with and fed in `encoded`.
+function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false, encoder = true } = {}) {
   const rendered = [];
   const played = [];
+  const encoded = { created: [], configured: [], fed: [] };
   const buffer = (length, rate, fill) => {
     const data = new Float32Array(length).fill(fill);
     return { length, sampleRate: rate, duration: length / rate, getChannelData: () => data };
@@ -1682,7 +1856,8 @@ function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false } = {})
     }
   }
   class OfflineAudioContext {
-    constructor(_channels, length, rate) {
+    constructor(channels, length, rate) {
+      this.channels = channels;
       this.length = length;
       this.rate = rate;
       this.destination = {};
@@ -1696,11 +1871,30 @@ function fakeWebAudio({ seconds = 200, level = 0.25, undecodable = false } = {})
       };
     }
     async startRendering() {
-      rendered.push({ rate: this.rate, span: this.span });
+      rendered.push({ rate: this.rate, channels: this.channels, span: this.span });
       return buffer(this.length, this.rate, level);
     }
   }
-  return { globals: { AudioContext, OfflineAudioContext, Blob }, rendered, played, AudioContext };
+  const WasmMediaEncoder = {
+    createEncoder: async (mime, wasm) => {
+      encoded.created.push([mime, wasm]);
+      return {
+        configure: (options) => encoded.configured.push(options),
+        encode: (channels) => {
+          encoded.fed.push(channels.map((channel) => channel.length));
+          return new Uint8Array([1, 2, 3]);
+        },
+        finalize: () => new Uint8Array([4]),
+      };
+    },
+  };
+  return {
+    globals: { AudioContext, OfflineAudioContext, Blob, ...(encoder ? { WasmMediaEncoder } : {}) },
+    rendered,
+    played,
+    encoded,
+    AudioContext,
+  };
 }
 
 function clipBody(params, { known = true, lang } = {}) {
@@ -1786,11 +1980,11 @@ test("any part of the song: a file is cut in the browser and only the picked spa
   await waitFor(() => shown(page));
   assert.equal(page.kept.get(CLIP_ADVERT_KEY), JSON.stringify(EXCERPT_ADVERT));
   page.document.querySelector("#part-open").click();
-  // The preview stays the first source; a tab's sound needs Chromium on a computer.
+  // The whole song is the first source and opens; the preview is only its fallback. A tab's sound needs Chromium
+  // on a computer.
   assert.deepEqual(sourceButtons(page).map((button) => button.textContent),
-    ["The 30-second preview", "A file of the song"]);
+    ["Any part of the whole song", "A file of the song"]);
   assert.deepEqual(sourceButtons(page).map((button) => button.getAttribute("aria-pressed")), ["true", "false"]);
-  assert.equal(page.text("#part-panel .part-intro"), `New · beta ${PART_INTRO}`);
 
   sourceButtons(page)[1].click();
   assert.equal(sourceButtons(page)[1].getAttribute("aria-pressed"), "true");
@@ -1825,8 +2019,15 @@ test("any part of the song: a file is cut in the browser and only the picked spa
   const before = shown(page).dataset.id;
   page.document.querySelector("#part-apply").click();
   await waitFor(() => posts.length === 1 && shown(page) && shown(page).dataset.id !== before);
-  // Only the span is rendered and sent: 20 s, mono, 24 kHz, 16 bits, at full scale.
-  assert.deepEqual(audio.rendered, [{ rate: 24000, span: [5, 20] }]);
+  // Only the span is cut and sent: 20 s, through the catalog's own encode (MP3, 128 kbit/s, both
+  // channels at 44.1 kHz, fed to the encoder as 20 s of each), then as mono, 24 kHz, 16 bits, at full scale.
+  assert.deepEqual(audio.rendered, [
+    { rate: 44100, channels: 2, span: [5, 20] },
+    { rate: 24000, channels: 1, span: [0, 20] },
+  ]);
+  assert.deepEqual(audio.encoded.created, [["audio/mpeg", "/vendor/lame/mp3.wasm"]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(audio.encoded.configured)), [{ sampleRate: 44100, channels: 2, bitrate: 128 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(audio.encoded.fed.flat())), Array(2 * 20).fill(44100));
   assert.equal(posts[0].init.method, "POST");
   assert.equal(posts[0].init.headers["Content-Type"], "audio/wav");
   assert.deepEqual(await wavOf(posts[0]),
@@ -1958,7 +2159,7 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   await waitFor(() => shown(page));
   page.document.querySelector("#part-open").click();
   assert.deepEqual(sourceButtons(page).map((button) => button.textContent),
-    ["The 30-second preview", "Any part, from YouTube or another tab experimental", "A file of the song"]);
+    ["Any part of the whole song", "Any part, from YouTube or another tab experimental", "A file of the song"]);
   sourceButtons(page)[1].click();
   assert.match(page.text("#part-panel .part-intro"), /^Experimental Soundalike holds only a 30-second preview of each song\./);
   assert.deepEqual(page.texts("#part-panel .clip-steps li").map((step) => step.slice(0, 28)),
@@ -2009,7 +2210,9 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   assert.equal(page.document.querySelector("#clip-stop").hidden, false);
   // Six blocks of five seconds arrive from the worklet.
   for (let block = 0; block < 6; block += 1) {
-    share.taps[0].port.onmessage({ data: new Float32Array(5 * CLIP_RATE).fill(0.1) });
+    share.taps[0].port.onmessage({
+      data: [new Float32Array(5 * CLIP_RATE).fill(0.1), new Float32Array(5 * CLIP_RATE).fill(0.1)],
+    });
   }
   await waitFor(() => page.document.querySelector("#part-span"));
   assert.equal(share.stopped, 3);
@@ -2018,10 +2221,133 @@ test("a tab's sound is offered in Chromium on a computer, captured without voice
   key(page, "End");
   page.document.querySelector("#part-apply").click();
   await waitFor(() => posts.length === 1);
-  assert.deepEqual(audio.rendered, [{ rate: 24000, span: [15, 15] }]);
+  assert.deepEqual(audio.rendered, [
+    { rate: 44100, channels: 2, span: [15, 15] },
+    { rate: 24000, channels: 1, span: [0, 15] },
+  ]);
   assert.equal(posts[0].params.get("id"), String(AMANGA_ID));
   await waitFor(() => page.text("#part-chip") === "Matching your clip (0:15–0:30 of your capture) · whole preview");
   assert.deepEqual(page.errors, []);
+});
+
+test("any part of the whole song: the server cuts it, and the page sends only the song and two times", async () => {
+  const requests = [];
+  const part = (params) => {
+    requests.push(Object.fromEntries(params));
+    if (params.get("info")) return json(200, { ok: true, duration: 215, min_s: 10, max_s: 30 });
+    return json(200, { ...clipBody(params), fetch: { source: "youtube" } });
+  };
+  const audio = fakeWebAudio();
+  const { page, posts } = loadClips({ audio, part });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  // The panel opens on the whole song.
+  assert.equal(sourceButtons(page)[0].textContent, "Any part of the whole song");
+  assert.equal(sourceButtons(page)[0].getAttribute("aria-pressed"), "true");
+  await waitFor(() => page.document.querySelector("#part-span"));
+  assert.deepEqual(requests, [{ id: String(AMANGA_ID), info: "1" }]);
+  // The timeline is the whole song's length, as the server gives it; there is nothing to play here.
+  assert.deepEqual(page.texts("#part-panel .part-ticks span"), ["0:00", "0:54", "1:48", "2:41", "3:35"]);
+  assert.equal(page.document.querySelector("#part-play"), null);
+  assert.deepEqual(page.texts("#part-panel .part-lengths button"), ["10 s", "15 s", "20 s"]);
+  key(page, "End");
+  page.document.querySelectorAll("#part-panel .part-lengths button")[2].click();
+  assert.equal(page.text("#part-label"), "3:15–3:35 of the song · 20 s");
+
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => requests.length === 2);
+  await waitFor(() => page.text("#part-chip") === "Matching 3:15–3:35 of the song · whole preview");
+  // No audio is cut or encoded in the page and nothing is posted.
+  assert.deepEqual(requests[1], { k: "20", lang: "same", id: String(AMANGA_ID), start: "195", end: "215" });
+  assert.equal(posts.length, 0);
+  assert.deepEqual(audio.rendered, []);
+  assert.deepEqual(audio.encoded.created, []);
+
+  // The language switch asks for the same part again.
+  await waitFor(() => shown(page));
+  page.document.querySelector("#language-toggle").click();
+  await waitFor(() => requests.length === 3);
+  assert.deepEqual(requests[2], { ...requests[1], lang: "all" });
+  assert.deepEqual(page.errors, []);
+});
+
+test("a part cut from a recording the server could not check says so on the chip", async () => {
+  const part = (params) =>
+    params.get("info")
+      ? json(200, { ok: true, duration: 215, min_s: 10, max_s: 30 })
+      : json(200, { ...clipBody(params), fetch: { source: "youtube", verified: false } });
+  const { page } = loadClips({ audio: fakeWebAudio(), part });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  await waitFor(() => page.document.querySelector("#part-span"));
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => /unverified recording/.test(page.text("#part-chip")));
+  assert.match(page.text("#part-chip"), /^Matching .* of the song · unverified recording · whole preview$/);
+  assert.match(page.document.querySelector("#part-chip-note").title || page.document.querySelector("#part-chip").innerHTML, /another master/);
+  assert.deepEqual(page.errors, []);
+});
+
+test("a song the server cannot cut says so, keeps the clip entry, and without the service the picker is the preview's", async () => {
+  const refuse = (params) =>
+    params.get("info")
+      ? json(200, { ok: true, duration: 215, min_s: 10, max_s: 30 })
+      : json(404, { ok: false, error: "no recording of this song could be verified against its preview" });
+  const { page } = loadClips({ part: refuse });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  await waitFor(() => page.document.querySelector("#part-span"));
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => /couldn't find a recording of this song/.test(page.text("#matches") || page.text("#out") || ""));
+  // A refusal about this one song does not turn the page's clip entry off.
+  assert.equal(page.kept.get(CLIP_ADVERT_KEY), JSON.stringify(EXCERPT_ADVERT));
+
+  const missing = loadClips();
+  await waitFor(() => shown(missing.page));
+  missing.page.document.querySelector("#part-open").click();
+  // No part service: the picker opens on the 30-second preview instead, which needs none.
+  await waitFor(() => /can't cut parts from this song's recording/.test(missing.page.text("#part-panel .part-intro")));
+  assert.equal(missing.page.text("#part-panel .part-intro"),
+    "New · beta We can't cut parts from this song's recording right now. Pick the part of the 30-second preview you care about.");
+  assert.ok(missing.page.document.querySelector("#part-span") && missing.page.document.querySelector("#part-play"));
+});
+
+test("without the MP3 encoder no clip is sent, and the page says so", async () => {
+  const { page, posts } = loadClips({ audio: fakeWebAudio({ encoder: false }) });
+  await waitFor(() => shown(page));
+  page.document.querySelector("#part-open").click();
+  sourceButtons(page)[1].click();
+  await chooseFile(page);
+  page.document.querySelector("#part-apply").click();
+  await waitFor(() => /encoder could not be loaded/.test(page.text("#clip-status")));
+  assert.equal(posts.length, 0);
+  assert.equal(page.document.querySelector("#part-apply").disabled, false);
+});
+
+test("the tab-capture worklet hands over both channels, and a mono source as two equal ones", () => {
+  let processor;
+  const sent = [];
+  vm.runInNewContext(read("../clip-tap.js"), {
+    AudioWorkletProcessor: class {
+      constructor() {
+        this.port = { postMessage: (message) => sent.push(message) };
+      }
+    },
+    registerProcessor: (_name, type) => {
+      processor = new type();
+    },
+  });
+  const left = Float32Array.of(0.1, 0.2);
+  const right = Float32Array.of(-0.3, -0.4);
+  assert.equal(processor.process([[left, right]]), true);
+  assert.deepEqual(Array.from(sent[0][0]), Array.from(left).map(Math.fround));
+  assert.deepEqual(Array.from(sent[0][1]), Array.from(right).map(Math.fround));
+  // What is handed on is a copy: the browser reuses its own input blocks.
+  assert.notEqual(sent[0][0].buffer, left.buffer);
+  assert.equal(processor.process([[left]]), true);
+  assert.deepEqual(Array.from(sent[1][0]), Array.from(sent[1][1]));
+  assert.notEqual(sent[1][0].buffer, sent[1][1].buffer);
+  assert.equal(processor.process([[]]), true);
+  assert.equal(sent.length, 2);
 });
 
 test("a share without sound, or with silence, says what to do instead of matching", async () => {
@@ -2044,7 +2370,7 @@ test("a share without sound, or with silence, says what to do instead of matchin
   second.page.document.querySelector("#clip-capture").click();
   await waitFor(() => quiet.taps.length === 1);
   for (let block = 0; block < 4; block += 1) {
-    quiet.taps[0].port.onmessage({ data: new Float32Array(5 * CLIP_RATE) });
+    quiet.taps[0].port.onmessage({ data: [new Float32Array(5 * CLIP_RATE), new Float32Array(5 * CLIP_RATE)] });
   }
   await waitFor(() => /^Almost nothing/.test(second.page.text("#clip-status")));
   assert.equal(second.page.text("#clip-status"),

@@ -63,6 +63,10 @@ data class SoundalikeResults(
     val parts: PartLimits? = null,
     /** The part of the preview these matches are for; null when they are for the whole preview. */
     val part: Part? = null,
+    /** The span of the whole song (seconds of the song) these matches are for; null for a preview or a whole preview. */
+    val songPart: Part? = null,
+    /** The whole-song part was cut from a recording that could not be checked against the preview (another master). */
+    val unverified: Boolean = false,
 )
 
 sealed class SoundalikeError(message: String) : Exception(message) {
@@ -75,4 +79,5 @@ sealed class SoundalikeError(message: String) : Exception(message) {
         else "Too many requests. Try again in a minute."
     )
     class Server(val status: Int) : SoundalikeError("Soundalike had a problem ($status). Try again in a moment.")
+    class NoRecording : SoundalikeError("Soundalike couldn't find a recording of this song to cut that part from.")
 }

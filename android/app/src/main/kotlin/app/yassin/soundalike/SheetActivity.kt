@@ -132,8 +132,10 @@ class SheetActivity : ComponentActivity() {
     private fun load(intent: Intent) {
         if (intent.action == Intent.ACTION_SEND) {
             // What a music app really hands over differs per app and version; keep it readable in logcat.
+            // Reading an extra of the other app's own class throws: that must not cost the user the share.
             @Suppress("DEPRECATION")
-            val extras = intent.extras?.let { bundle -> bundle.keySet().joinToString { "$it=${bundle.get(it)}" } }
+            val extras = runCatching { intent.extras?.let { bundle -> bundle.keySet().joinToString { "$it=${bundle.get(it)}" } } }
+                .getOrElse { "unreadable ($it)" }
             Log.i("Soundalike", "share from $referrer type=${intent.type} flags=0x${Integer.toHexString(intent.flags)} extras: $extras")
         }
         model.load(Request.from(intent, referrer))
@@ -208,6 +210,8 @@ class SheetActivity : ComponentActivity() {
                     isPlaying = model::isPlayingInSpotify,
                     onRetry = model::retry,
                     onMatchPart = model::matchPart,
+                    onMatchSongPart = model::matchSongPart,
+                    songLength = model::songLength,
                     missingApp = model.missingApp,
                     onGetApp = model::installMissingApp,
                     onDismissMissingApp = { model.missingApp = null },

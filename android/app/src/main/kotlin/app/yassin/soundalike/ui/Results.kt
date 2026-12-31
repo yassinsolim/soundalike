@@ -86,6 +86,8 @@ fun ResultsList(
     playsAtOnce: (Match) -> Boolean = { false },
     isPlaying: (Match) -> Boolean = { false },
     onMatchPart: (Part?) -> Unit = {},
+    onMatchSongPart: (Part) -> Unit = {},
+    songLength: suspend () -> Int? = { null },
 ) {
     if (missingApp != null) {
         AlertDialog(
@@ -150,7 +152,7 @@ fun ResultsList(
                 state.results.parts?.forSongOf(state.results.seed.durationSeconds)?.let { limits ->
                     item(key = "part") {
                         PartControl(
-                            state.results, limits, player, onMatchPart,
+                            state.results, limits, player, onMatchPart, onMatchSongPart, songLength,
                             onOpened = { scope.launch { list.animateScrollToItem(partIndex) } },
                         )
                     }

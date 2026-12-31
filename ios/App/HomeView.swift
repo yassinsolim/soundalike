@@ -375,6 +375,7 @@ struct ResultsScreen: View {
             // One app to play in (Spotify connected, or an Apple Music subscription): no switch.
             // It's offered only to people who can play in both, or in neither.
             showsTargetPicker: checkedAppleMusic && spotify.isConnected == canUseAppleMusic,
+            parts: model.partActions(allowsClips: true),
             retry: { model.retry() }
         )
             .navigationTitle("Soundalikes")
@@ -477,6 +478,10 @@ struct ResultsScreen: View {
                             try await SpotifyAccount().play(trackIDs: list.contains(id) ? list : [id], startingAt: id)
                         } catch SpotifyError.noActiveDevice {
                             // Spotify isn't running anywhere: open the song there instead.
+                            await Opener.open(URL(string: "https://open.spotify.com/track/\(id)")!)
+                        } catch where SpotifyAccount.webAPIRefused {
+                            // Spotify refused this account (a known id skips the search that notices first).
+                            spotifyPlays = false
                             await Opener.open(URL(string: "https://open.spotify.com/track/\(id)")!)
                         }
                     } }

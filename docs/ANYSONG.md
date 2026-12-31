@@ -85,8 +85,8 @@ genre-incoherent results than the Sounds like tab (39 % vs 50 %) and more Listen
 ## Architecture
 
 ```
-browser ── Cloudflare ── tunnel ── CT 408 Caddy :8080 ─┬─ /api/anysong/*  ─▶ CT 409 :8790  anysong.api (RTX 2070 SUPER)
-                                                        └─ everything else ─▶ web gateway (webapp/)
+browser ── Cloudflare ── tunnel ── web host Caddy :8080 ─┬─ /api/anysong/*  ─▶ GPU host :8790  anysong.api (RTX 2070 SUPER)
+                                                          └─ everything else ─▶ web gateway (webapp/)
 ```
 
 - The home page, [`webapp/index.html`](../webapp/index.html) with [`webapp/search.js`](../webapp/search.js), is the
@@ -201,10 +201,11 @@ browser ── Cloudflare ── tunnel ── CT 408 Caddy :8080 ─┬─ /api
   `/similar` results are free, and a name lookup the catalog cannot answer spends one `/search` request, plus one
   for each further Deezer request when the name is not found as given (when that budget is spent, a song with
   another catalog release uses it instead of failing). A `POST` gets a 404 unless `--excerpts` is on; its body is
-  not read (up to 2 MiB is skimmed so the client sees the answer; after more the connection closes). Clients are
-  keyed by `--client-ip-header` (`CF-Connecting-IP`) with IPv6 grouped per /64; only enable that flag while the
-  port is reachable solely through the proxy chain. Excess concurrent live work returns 503 (`--max-pending`),
-  which the page retries with backoff.
+  not read (up to 2 MiB is skimmed so the client sees the answer; after more, or a chunked body, the answer ends the
+  connection, which is half-closed and drained for up to a second so that a proxy still sending the body reads the
+  answer rather than a reset). Clients are keyed by `--client-ip-header` (`CF-Connecting-IP`) with IPv6 grouped per
+  /64; only enable that flag while the port is reachable solely through the proxy chain. Excess concurrent live work
+  returns 503 (`--max-pending`), which the page retries with backoff.
 
 Errors are `{ok:false, error}` with 400 (bad parameters), 404 (unknown track or song / no preview), 422
 (undecodable preview), 429 (rate limit), 502 (Deezer), 503 (busy) or 504 (timed out waiting for an identical
@@ -522,7 +523,11 @@ The answer has the shape of `similar` with `query.source` `excerpt`, `query.seco
   `Content-Length` and no chunked encoding (411), at most `--excerpt-max-mb` (413; 6 MB in production), the
   parameters (400), the client's own excerpt budget (429 with `Retry-After`; `--excerpt-per-min`, 6 a minute and a
   burst of 2 in production), and that no other clip is being read or ranked (503 with `Retry-After: 2`: one clip at
-  a time, never queued). The body is then read against a 20 s deadline (408, connection closed).
+  a time, never queued). The body is then read against a 20 s deadline (408, connection closed). A refusal that
+  leaves a body over 2 MiB unread (or a chunked one) ends the connection: the answer is sent, the connection
+  half-closed, and what still arrives is read and dropped for up to a second before it closes; closed at once, the
+  system resets a connection with unread data, and Caddy, still sending the body, then answered 502 or nothing
+  about half the time (agent-hub #440).
 - **What decodes.** The container is told by its first bytes, not by `Content-Type`. Production takes WAV only
   (`--excerpt-formats`, default `wav`): `audio.decode_wav` reads PCM of 8 to 32 bits and IEEE float with numpy, in
   this process, with no decoder library and no other program, never trusting a chunk size beyond the bytes that
@@ -554,17 +559,29 @@ preview (an older engine ignores the parameter), so the client drops the part; a
 parameter (400 or 404) is asked once more without it.
 
 - **Website** ([`webapp/search.js`](../webapp/search.js)): "Match a part" follows the seed's preview button. It
-  opens a timeline of the preview (its waveform, read from Deezer's CDN with WebAudio, or a plain bar) with a span
+  opens on the whole song where that is offered (below); otherwise, and as its fallback, on a timeline of the
+  preview (its waveform, read from Deezer's CDN with WebAudio, or a plain bar) with a span
   to drag, resize by its edges or by the length buttons, and move with the arrow keys (Shift changes the length).
   Times are song times when the place of the preview is known (`song_offset_s`, or the usual 0:48 for a song the
   search listed as 90 seconds or longer), else preview times. "Play this part" plays just the span, and Apply
   reloads the lists. A chip ("Matching 0:58–1:13 of the song · whole preview") leads back. The part is in the
   share link (`#id=<id>&tab=<tab>&part=<start>-<end>`, also as `/?id=…&part=…`) and in the request, so each part
   has its own cached answer. A newly picked song always starts from its whole preview.
-  - **Any part of the song (website only).** The preview is all Soundalike holds, so any other part has to come
-    from audio the listener is playing or has. When the answer on screen also has `query.parts.excerpt`
-    (`{min_s, max_s, max_bytes}`: an engine with `--excerpts`), the panel gets a row of sources after "The
-    30-second preview":
+  - **Any part of the whole song (all clients).** `GET /api/anysong/part?id=<Deezer id>&start=&end=[&k&lang&scene&dedupe]`
+    (10 to 30 s of the song) is answered by the part service on the media host: it finds a recording (the music
+    library first, then YouTube through yt-dlp), prefers one that contains the catalog preview (correlation of at
+    least 0.5; `fetch.verified` true), else uses the first YouTube hit of the right length with no other-version word
+    in its title and says `fetch.verified: false` (clients show "unverified recording"; none at all: 404), cuts the part, applies the catalog's MP3 pass, and has the engine match it. It answers like
+    `similar` plus a `fetch` field (`source` is `library` or `youtube`); `info=1` gives the song's length for a
+    timeline and starts finding the song's recording in the background (one song at a time), so the first part
+    asked for skips the searches and the download; a part of a song whose recording is known skips the preview
+    too. Limits: 6 parts a minute per listener, 2 at once, recordings up to 20 minutes. About 5 to 9 s for a song
+    not fetched yet, about 3 s once its recording is here (2026-12-16: 3.2 to 3.5 s, of which the engine 1.8 to 2.1 s).
+  - **Any part of the song (website only).** When the answer on screen also has `query.parts.excerpt`
+    (`{min_s, max_s, max_bytes}`: an engine with `--excerpts`), "Match a part" opens on **Any part of the whole
+    song**; when the part service can't cut the song (`?info=1` fails) that panel becomes the 30-second
+    preview's picker with "Play this part". The preview is a source of its own only where the whole song is not
+    offered (no excerpts or no WebAudio). The row of sources also has the listener's own audio:
     - **Any part, from YouTube or another tab** (experimental; Chromium browsers on a computer). The listener
       opens the song in another tab at the part they want (a YouTube link and a time can be pasted and are opened
       as `youtube.com/watch?v=…&t=…s`; with a seed there is also a YouTube search link), presses Capture and
@@ -580,8 +597,14 @@ parameter (400 or 404) is asked once more without it.
     - **A file of the song** (chosen or dropped; decoded in the page with WebAudio, never uploaded).
 
     Either gives a timeline of the whole capture or file with the same span (10, 15 or 20 seconds, moved by the
-    second) and "Play this part". Apply renders only the span to one channel at 24 kHz, brings it to full scale
-    (the sound model hears level), and sends it as a 16-bit WAV (0.5 to 1 MB) with
+    second) and "Play this part". Apply renders only the span as two channels at 44.1 kHz and encodes it the way
+    the catalog's own audio was encoded (LAME MP3, 128 kbit/s constant, joint stereo; LAME 3.100 as WebAssembly,
+    vendored in [`webapp/vendor/lame`](../webapp/vendor/lame)): the sound model hears that encode, and without the
+    pass a clip from another source finds its own song first 22 % of the time instead of 97 % (`ENCODE_REPORT.md`
+    in the anysong-lab, 2026-12-08; measured on Apple previews, not on tab captures). The pass needs both channels
+    and the treble, so files decode at 44.1 kHz stereo (longer than half an hour is refused) and the tab capture
+    keeps both channels. The result is decoded again, brought to one channel at 24 kHz and full scale (the sound
+    model hears level), and sent as a 16-bit WAV (0.5 to 1.5 MB) with
     `POST /api/anysong/excerpt?id=<seed>`: the clip replaces the preview as the audio, while the song, its artist,
     language and links stay the seed's. The chip reads "Matching your clip (0:00–0:20 of your capture) · whole
     preview"; the language and Audio only switches send the same clip again. A clip is never in a link (the
@@ -591,10 +614,13 @@ parameter (400 or 404) is asked once more without it.
     Listeners also play, no share link, and a clip the server names as a catalog song takes that song as its
     seed. Firefox and Safari share no tab audio, so they get the file source only; a browser without WebAudio
     gets neither.
-- **Spotify extension** (runtime 2.16.0): the same control in the page's header, drawn with the theme's colours.
-  The page plays no previews, so "Play this part" plays the song in Spotify from about where the part starts and
-  pauses when it is over. Saved lists are kept per part (`…:part:<start>-<end>` in the cache id), and nothing is
-  remembered from one search to the next.
+- **Spotify extension** (runtime 2.16.0; whole song first from 2.18.0, a second choice in 2.17.0): the same
+  control in the page's header, drawn with the theme's colours. It opens on the whole song, falling back to the preview, and uses the part
+  service ([`services/part-fetch`](../services/part-fetch/README.md)): its timeline is the song's length
+  (`?info=1`), Apply asks `GET /api/anysong/part?id&start&end`, saved lists are kept per span
+  (`…:song:<start>-<end>`). The page plays no previews, so "Play this part" plays the song in Spotify from about
+  where the part starts and pauses when it is over (preview parts only). Saved lists are kept per part
+  (`…:part:<start>-<end>` in the cache id), and nothing is remembered from one search to the next.
 - **Phones**: `/api/mobile/similar` takes `part=` and reports `query.part` and `query.parts`
   ([Mobile API](#mobile-api)).
   - **`/find` page** ([`webapp/find/index.html`](../webapp/find/index.html)): it has the control in its own inline
@@ -613,7 +639,25 @@ parameter (400 or 404) is asked once more without it.
     preview and Apply reloads the list; a chip ("Matching 0:58–1:08 of the song", then "Whole preview") leads back.
     Song times are used when the server gives the preview's place or the song is known to be 90 s or longer. The
     part stays while the player moves on to other songs and ends when another song's list is loaded.
-  - The iPhone app has no control yet.
+  - **Android app**: also has Any part of the whole song (see its README); the picker opens on it and falls back
+    to the preview.
+  - **iPhone app** ([`ios/`](../ios/README.md#match-a-part)): "Match a part" (beta) sits under the song in the
+    results, in the app and in the share extension, and opens one picker with no choice of source. It opens on the
+    whole song: `?info=1` gives the timeline ("Loading the song's length…" meanwhile), the part is 10 to 30 s on a
+    5-second grid (drag it or its edges, tap the bar, −5 s / +5 s, the length buttons, or type it exactly, such as
+    "1:40–2:05"), and Apply asks `GET /api/anysong/part?id&start&end`; the chip reads "Matching 1:40–2:05 of the
+    song", with "· unverified recording" for `fetch.verified: false`. Only when the song has no Deezer id, `?info=1`
+    fails, or a part of it came back 404 (remembered for the song) is it the 30-second preview's picker: 10 to 20 s,
+    "Play this part" from `/api/preview`, Apply with `part=`, and song times only when the answer has
+    `song_offset_s` (else "of the preview"; the app never assumes 0:48). "Whole preview" leads back, and a newer
+    request or another song cancels the one in flight, so an older answer never replaces newer lists. When the
+    answer also has `query.parts.excerpt`, the app (not the share extension) offers "Your own audio" beside the
+    picker: **Listen to this part** records 10, 15 or 20 s with the microphone while the song plays out loud in the
+    music app (refused with headphones, Bluetooth, AirPlay or a car as the output, and when it heard almost
+    nothing), and **From a file** decodes an audio file on the phone and sends only the chosen span. Both send a
+    16-bit mono WAV at 22,050 Hz to `POST /api/anysong/excerpt?id=<seed>`, and the chip reads "Matching your clip
+    (0:00–0:15 of your recording)" or "… of your file". Nothing of the clip is kept. `/api/mobile/similar` does not
+    pass `parts.excerpt` on yet, so production shows neither.
 - **Which lists follow.** Best matches, Listeners also play and Melody match are read from the one answer, so all
   three follow the part; Listeners also play still starts from the whole song's listeners. The extension's Sounds
   like list (local companion or the older hosted library) always uses the whole song.
@@ -873,7 +917,7 @@ of 16–31 ms on the RTX 5080. `/healthz` reports the model's description under 
 
 ## Deployment (homelab)
 
-GPU host CT 409 (`/opt/soundalike`): `src/`, `venv/`, checkpoints under `ckpt/`, upstream code under `ext/`,
+The GPU host, a container on a homelab server (`/opt/soundalike`): `src/`, `venv/`, checkpoints under `ckpt/`, upstream code under `ext/`,
 offline Hugging Face cache in `hf/`, and indexes with `index/current` → the live index. Each index directory also
 holds the catalog tables it was built with: `catalog_meta.npz` for titles, `languages.npz` for language labels
 (`--languages`), `scene.npz` for the scene layer (`--scene`), `core_ids.npy` for the catalog tiers (`--core-ids`;
@@ -889,7 +933,8 @@ crawled ones, served with the catalog tiers and samples' stage 1 in fp16 (`--hal
 2026-11-22 (v12) `index/current` is the 1,109,024-song index with the whitened sonic channel and the v12 tables
 listed below. The service is
 [`deploy/homelab/soundalike-anysong.service`](../deploy/homelab/soundalike-anysong.service) (user `anysong`,
-`MemoryMax=14G` since v12, 6G before; enabled at boot; startup loads and warms the models and index). Before v12
+`MemoryMax=24G` since the tables are resident (2026-12), 14G since v12, 6G before; enabled at boot; startup loads and
+warms the models and index). Before v12
 the process itself used about 4 GB of RAM; the rest of the cap is page cache for the memory-mapped windows, which
 the kernel trims.
 
@@ -908,6 +953,19 @@ Measured on the RTX 5080 with the process capped at 8 GB (`--vram-cap-gb 8`), St
 holds about 5.3 GB of host memory (0.4 GB of it page-locked buffers). Every request reads 8.1 GB from the file
 cache (`samples/proj.npy`, `sonic/proj.npy`, `sonic/full.npy`, `heads/h4.emb.npy`), so the container needs room
 to keep those cached: 16 GB with `MemoryMax=14G`. If they fall out of the cache every request waits for the disk.
+
+**Resident host tables.** On a ZFS host those reads go through the host's ARC, which every guest shares, not the
+container's page cache, so no `MemoryMax` keeps them cached. Measured on 2026-12-09, 20 uncached requests on the
+2070 SUPER each read 0.4 to 2.6 GB of their 8.5 GB from the NVMe (median 1.2 GB; engine time median 3.2 s).
+`--resident-host-tables GB` reads the host tables and the streamed consensus windows once at start into the
+process's own memory, page-locked for CUDA (`cudaHostRegister`: the system never swaps them out and the copies to the
+card read them directly), up to that many GB in all, and keeps at least `--resident-reserve-gb` (default 2 GB) of
+memory available after each table. A table that does not fit or fails to load streams as before; `/healthz` lists
+both under `resident_host_tables`. The blocks, and so every list, are the same. The unit holds the four tables
+(8.5 GB) with `--resident-host-tables 9`, `MemoryMax=24G`, in a 26 GB container; without the flag (or with 0) the
+service streams as before. The streamed consensus windows are the sonic index's `full.npy`, so when they are resident
+the sonic channel's exact re-scoring takes its candidate rows from them as well, instead of reading them from the file
+(the same rows; the log says `sonic exact re-scoring: rows from the resident sonic/full.npy`).
 
 One directory holds everything of an index, with fixed names (the unit's flags point into `index/current`):
 `melody/`, `samples/`, `sonic/` (index_build / index_whiten output), `heads/h2.*` and `heads/h4.*`,
@@ -928,21 +986,22 @@ Whisper language model (`--language-model`) lives in `ckpt/whisper-large-v3-turb
 Swapping the index:
 
 ```sh
-scp -r index_new root@ct409:/opt/soundalike/index-store/NAME          # parallel scp per file is fastest
+scp -r index_new <gpu-host>:/opt/soundalike/index-store/NAME          # parallel scp per file is fastest
 cd /opt/soundalike/index-store/NAME && sha256sum -c ../NAME.sha256 && chmod -R go-w .
 cp catalog_meta.npz languages.npz scene.npz tempo.npz durations.npz core_ids.npy ranker.npz /opt/soundalike/index-store/NAME/   # its tables
 systemctl stop soundalike-anysong
 ln -sfn /opt/soundalike/index-store/NAME /opt/soundalike/index/current
 systemctl start soundalike-anysong && journalctl -u soundalike-anysong -f   # wait for "ready in ..."
-curl -s 192.168.1.47:8790/healthz
+curl -s "$ANYSONG_HOST:8790/healthz"                                  # the GPU host's LAN address
 ```
 
 Keep the previous index directory until the new one has been checked; rolling back is the same symlink swap.
 
-Public routing lives on CT 408: `"proxy_paths": {"/api/anysong/*": "192.168.1.47:8790"}` in the soundalike entry of
-`/etc/web/sites.json`, applied with `web-caddy-gen`. The API then listens on the LAN address
-(`ANYSONG_HOST=192.168.1.47`), and the Proxmox firewall for CT 409 only admits port 8790 from CT 408, which keeps
-`CF-Connecting-IP` trustworthy. The page itself ships with the normal `main` deploy.
+Public routing lives on the web host: `"proxy_paths": {"/api/anysong/*": "<gpu-host-lan-address>:8790"}` in the
+soundalike entry of `/etc/web/sites.json`, applied with `web-caddy-gen`. The API then listens on the GPU host's LAN
+address (`ANYSONG_HOST`, set in `/etc/soundalike/anysong.env` on that host), and the firewall for the GPU host only
+admits port 8790 from the web host, which keeps `CF-Connecting-IP` trustworthy. The page itself ships with the
+normal `main` deploy.
 
 Catalog growth runs on the same host as
 [`deploy/homelab/soundalike-crawl.service`](../deploy/homelab/soundalike-crawl.service), from its own copy of the

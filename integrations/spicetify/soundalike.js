@@ -19,7 +19,7 @@
 // README for Marketplace or manual setup.
 
 (function soundalike() {
-  const RUNTIME_SEMANTIC_VERSION = "2.16.0";
+  const RUNTIME_SEMANTIC_VERSION = "2.18.0";
   const LOCAL_SERVER = "http://127.0.0.1:8787";
   const PRIMARY_HOSTED_SERVER = "https://soundalike-api.yassin.app";
   const FALLBACK_HOSTED_SERVER = "https://soundalike.yassin.app";
@@ -104,6 +104,8 @@
   const PLAYER_BAR_SELECTOR = ".Root__now-playing-bar, .main-nowPlayingBar-container";
   const PAGE_BOTTOM_PADDING = 56;
   const BEST_MATCHES_ENDPOINT = `${FALLBACK_HOSTED_SERVER}/api/anysong/similar`;
+  // A part of the whole song, cut by the hosted part service from a recording it finds (services/part-fetch).
+  const PART_ENDPOINT = `${FALLBACK_HOSTED_SERVER}/api/anysong/part`;
   const BEST_MATCHES_POLICY = "anysong-main-consensus-v17";
   // Match a part: a server that can rank a part of the 30-second preview says
   // so in every answer (query.parts), so the control needs no request of its
@@ -127,6 +129,16 @@
     "Song times assume the preview sits where previews usually do; in a few songs it is elsewhere.";
   const PART_KEYS_NOTE =
     "Drag the part or its edges. Keyboard: arrow keys move it, Shift with an arrow key changes its length.";
+  const PART_SONG_INTRO =
+    "This is the whole song. Drag the part to match: Soundalike finds a recording of it, checks it is the same recording as the preview, and matches that part.";
+  const PART_SONG_NOTE =
+    "Best matches, Listeners also play and Melody match follow the part; Sounds like always uses the whole song. " +
+    "Soundalike fetches a recording to cut the part from and stores nothing.";
+  const PART_UNVERIFIED_NOTE =
+    "Soundalike couldn't check this recording against the preview, so it is probably another master of the song, " +
+    "and the part may sit a little earlier or later than you picked.";
+  // An excerpt can take about 45 s at worst (two engine waits of 20 s).
+  const PART_TIMEOUT_MS = 60000;
   const PART_PLAY_TITLE =
     "Plays the song in Spotify from about where this part starts, then pauses or returns to where you were in it";
   // Audio only: the hosted lists come without the scene and listener layer
@@ -315,14 +327,26 @@
   const onlyTracks = (uris) =>
     Array.isArray(uris) && uris.length === 1 && uris[0].includes(":track:");
 
+  // The body can stall after the headers arrive, so the timer runs until it is read.
   async function fetchWithTimeout(url, options, timeoutMs) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    let response;
     try {
-      return await fetch(url, { ...options, signal: controller.signal });
-    } finally {
+      response = await fetch(url, { ...options, signal: controller.signal });
+    } catch (error) {
       clearTimeout(timeout);
+      throw error;
     }
+    const readJson = response.json;
+    response.json = async () => {
+      try {
+        return await readJson.call(response);
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    return response;
   }
 
   function anonymousNonce() {
@@ -1054,6 +1078,54 @@
 
   const partText = (part) => `${part[0]}-${part[1]}`;
 
+  // A part of the whole song: the hosted part service finds a recording of the Deezer track, cuts the span and
+  // has it matched, and answers like a clip does. span: [start, end] seconds of the song.
+  async function requestSongPartUncached(trackId, span, langMode = "same", audioOnly = false) {
+    const params = new URLSearchParams({
+      id: String(trackId),
+      start: String(span[0]),
+      end: String(span[1]),
+      k: String(HOSTED_RESULT_COUNT),
+      lang: langMode,
+    });
+    if (audioOnly) params.set("scene", "0");
+    for (let attempt = 0; ; attempt++) {
+      let response;
+      try {
+        response = await fetchWithTimeout(
+          `${PART_ENDPOINT}?${params}`,
+          { cache: "no-store" },
+          PART_TIMEOUT_MS
+        );
+      } catch (error) {
+        throw bestMatchesError(error?.name === "AbortError" ? 504 : 0);
+      }
+      let body = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+      if (response.status === 503 && attempt < BEST_MATCHES_RETRIES) {
+        await delay(BEST_MATCHES_RETRY_DELAY_MS * (attempt + 1));
+        continue;
+      }
+      if (!response.ok || !body?.ok) {
+        throw bestMatchesError(
+          response.ok ? 0 : response.status,
+          response.status === 404 ? "We couldn't find a recording of this song to cut that part from." : undefined
+        );
+      }
+      const data = compactBestMatches(body);
+      // Cut from a recording the service could not check against the preview (another master, usually).
+      if (body?.fetch?.verified === false) data.unverified = true;
+      if (!bestRows(data).length) {
+        throw bestMatchesError(0, "No best matches came back for this part.");
+      }
+      return data;
+    }
+  }
+
   // part: [start, end] seconds of the preview to match instead of all of it.
   async function requestBestMatchesUncached(
     title,
@@ -1115,40 +1187,44 @@
 
   // Audio-only and listener-aware lists are saved apart, so they never mix,
   // and so is the list of each part of the preview.
-  function bestMatchesCacheId(seedUri, langMode = "same", audioOnly = false, part = null) {
+  function bestMatchesCacheId(seedUri, langMode = "same", audioOnly = false, part = null, song = null) {
     return `best:${BEST_MATCHES_POLICY}:${audioOnly ? "audio" : "listeners"}:${langMode}:${seedUri}` +
-      (part ? `:part:${partText(part)}` : "");
+      (part ? `:part:${partText(part)}` : "") + (song ? `:song:${partText(song)}` : "");
   }
 
   // Lists saved before Stems have no Deezer ids, so they are fetched once more;
   // so are lists saved before the server could match a part, once it can.
-  function savedBestMatches(seedUri, langMode = "same", audioOnly = false, part = null) {
+  function savedBestMatches(seedUri, langMode = "same", audioOnly = false, part = null, song = null) {
     const cached = readCacheEntry(
       "recommendations",
-      bestMatchesCacheId(seedUri, langMode, audioOnly, part)
+      bestMatchesCacheId(seedUri, langMode, audioOnly, part, song)
     );
     return bestRows(cached).length && deezerId(cached.query?.id) &&
-      (cached.query.parts || !serverMatchesParts)
+      (song || cached.query.parts || !serverMatchesParts)
       ? { data: cached, cached: true }
       : null;
   }
 
+  // song: [start, end] of the whole song, asked of the part service for the Deezer track trackId.
   async function requestBestMatches(
-    title, artist, seedUri, langMode = "same", audioOnly = false, part = null
+    title, artist, seedUri, langMode = "same", audioOnly = false, part = null, song = null, trackId = null
   ) {
-    const saved = savedBestMatches(seedUri, langMode, audioOnly, part);
+    const saved = savedBestMatches(seedUri, langMode, audioOnly, part, song);
     if (saved) return saved;
-    const cacheId = bestMatchesCacheId(seedUri, langMode, audioOnly, part);
+    const cacheId = bestMatchesCacheId(seedUri, langMode, audioOnly, part, song);
     if (pendingRecommendations.has(cacheId)) {
       return pendingRecommendations.get(cacheId);
     }
-    const request = lookupSeedIsrc(seedUri)
-      .then((isrc) => requestBestMatchesUncached(title, artist, langMode, isrc, audioOnly, part))
+    const asked = song
+      ? requestSongPartUncached(trackId, song, langMode, audioOnly)
+      : lookupSeedIsrc(seedUri)
+        .then((isrc) => requestBestMatchesUncached(title, artist, langMode, isrc, audioOnly, part));
+    const request = asked
       .then((data) => {
         // A server without Match a part answered for the whole preview.
         writeCacheEntry(
           "recommendations",
-          data.query.part ? cacheId : bestMatchesCacheId(seedUri, langMode, audioOnly),
+          song || data.query.part ? cacheId : bestMatchesCacheId(seedUri, langMode, audioOnly),
           data
         );
         return { data, cached: false };
@@ -1507,6 +1583,7 @@
   function requestModeBestMatches(state) {
     const { seedTrack, seedUri, audioOnly } = state;
     const part = state.part || null;
+    const song = state.song || null;
     state.best = pendingResultList();
     state.limits = {};
     const request = settledRequest(requestBestMatches(
@@ -1515,13 +1592,15 @@
       seedUri,
       state.showAllLanguages ? "all" : "same",
       audioOnly,
-      part
+      part,
+      song,
+      state.deezerId || null
     ));
-    request.promise.then(() => settleBestMatches(state, audioOnly, request, part));
+    request.promise.then(() => settleBestMatches(state, audioOnly, request, part, song));
   }
 
-  function settleBestMatches(state, audioOnly, request, part = null) {
-    if (state.audioOnly !== audioOnly || !sameSpan(state.part, part)) return;
+  function settleBestMatches(state, audioOnly, request, part = null, song = null) {
+    if (state.audioOnly !== audioOnly || !sameSpan(state.part, part) || !sameSpan(state.song, song)) return;
     // A server without Match a part answered for the whole preview.
     if (part && request.ok && !request.value.data.query.part) state.part = null;
     settleResultsView(state, "best", request);
@@ -1576,9 +1655,30 @@
   // What the search's server can match, kept while a list reloads; null with a
   // server that can't match parts.
   function partLimits(state) {
-    if (state.best.status === "ready") state.partsInfo = state.best.data.query?.parts || null;
+    if (state.best.status === "ready") {
+      state.partsInfo = state.best.data.query?.parts || null;
+      state.deezerId = deezerId(state.best.data.query?.id) || state.deezerId || null;
+    }
     return state.partsInfo || null;
   }
+
+  // What the part service can cut from a song: 10 to 30 s, never longer than the song.
+  const songLimits = (total) => ({
+    total,
+    min: 10,
+    max: Math.min(30, Math.floor(total / PART_STEP_SECONDS) * PART_STEP_SECONDS),
+    offset: 0,
+  });
+
+  // The open picker's own limits: the preview's, or the whole song's.
+  function draftLimits(state) {
+    const draft = state?.partDraft;
+    return draft?.song ? songLimits(draft.total) : partLimits(state);
+  }
+
+  const songSpanLabel = (span) => `${clockText(span[0])}–${clockText(span[1])} of the song`;
+  const draftLabel = (state, draft) =>
+    draft.song ? songSpanLabel([draft.start, draft.end]) : spanLabel(state, [draft.start, draft.end]);
 
   // "0:58–1:13 of the song", or of the preview when its place is unknown.
   function spanLabel(state, part) {
@@ -1604,27 +1704,33 @@
   }
 
   function partChipMarkup(state, view) {
-    if (!state.part) return "";
-    return `<div class="sa-part-chip" role="status"><span>Matching ${esc(spanLabel(state, state.part))}` +
-      `${view === "sounds" ? " (not on Sounds like)" : ""}</span> · ` +
+    const label = state.song ? songSpanLabel(state.song) : state.part ? spanLabel(state, state.part) : "";
+    if (!label) return "";
+    const unverified = state.song && state.best?.data?.unverified
+      ? ` · <span class="sa-part-unverified" title="${esc(PART_UNVERIFIED_NOTE)}">unverified recording</span>`
+      : "";
+    return `<div class="sa-part-chip" role="status"><span>Matching ${esc(label)}` +
+      `${view === "sounds" ? " (not on Sounds like)" : ""}</span>${unverified} · ` +
       `<button class="sa-part-clear" type="button" title="Match the whole preview again">whole preview</button></div>`;
   }
 
   function partPanelMarkup(state, view) {
-    const limits = partLimits(state);
+    const limits = draftLimits(state);
     const draft = state.partDraft;
     if (!draft || !limits || view === "sounds") return "";
-    const base = limits.offset === null ? 0 : limits.offset;
+    const song = Boolean(draft.song);
+    const base = song || limits.offset === null ? 0 : limits.offset;
     const lengths = [];
     for (let length = limits.min; length <= limits.max; length += PART_STEP_SECONDS) lengths.push(length);
     const ticks = [];
-    for (let at = 0; at <= limits.total; at += 10) ticks.push(at);
-    const label = `${spanLabel(state, [draft.start, draft.end])} · ${draft.end - draft.start} s`;
-    const unchanged = sameSpan(state.part, [draft.start, draft.end]);
-    return `<section class="sa-part" id="sa-part" aria-label="Match a part of the preview">
-        <p class="sa-part-intro"><span class="sa-beta">New · beta</span> ${esc(PART_INTRO)}</p>
+    if (song) for (let quarter = 0; quarter <= 4; quarter += 1) ticks.push((limits.total * quarter) / 4);
+    else for (let at = 0; at <= limits.total; at += 10) ticks.push(at);
+    const label = `${draftLabel(state, draft)} · ${draft.end - draft.start} s`;
+    const unchanged = sameSpan(song ? state.song : state.part, [draft.start, draft.end]);
+    return `<section class="sa-part" id="sa-part" aria-label="Match a part of ${song ? "the song" : "the preview"}">
+        <p class="sa-part-intro"><span class="sa-beta">New · beta</span> ${esc(song ? PART_SONG_INTRO : PART_INTRO)}</p>
         <div class="sa-part-track">
-          <div class="sa-part-span" role="slider" tabindex="0" aria-label="Part of the preview to match" aria-valuemin="0" aria-valuemax="${limits.total - limits.min}" aria-valuenow="${draft.start}" aria-valuetext="${esc(label)}" style="left:${(100 * draft.start) / limits.total}%;width:${(100 * (draft.end - draft.start)) / limits.total}%"><i class="sa-part-edge" data-edge="start"></i><i class="sa-part-edge" data-edge="end"></i></div>
+          <div class="sa-part-span" role="slider" tabindex="0" aria-label="Part of the ${song ? "song" : "preview"} to match" aria-valuemin="0" aria-valuemax="${limits.total - limits.min}" aria-valuenow="${draft.start}" aria-valuetext="${esc(label)}" style="left:${(100 * draft.start) / limits.total}%;width:${(100 * (draft.end - draft.start)) / limits.total}%"><i class="sa-part-edge" data-edge="start"></i><i class="sa-part-edge" data-edge="end"></i></div>
         </div>
         <div class="sa-part-ticks" aria-hidden="true">${ticks.map((at) => `<span>${clockText(base + at)}</span>`).join("")}</div>
         <p class="sa-part-label">${esc(label)}</p>
@@ -1632,11 +1738,12 @@
           <span class="sa-part-lengths" role="group" aria-label="Length of the part">${lengths.map((length) =>
             `<button class="sa-part-length" type="button" data-length="${length}" aria-pressed="${length === draft.end - draft.start}">${length} s</button>`
           ).join("")}</span>
-          <button class="sa-part-play" type="button" title="${esc(PART_PLAY_TITLE)}">Play this part</button>
+          ${song ? "" : `<button class="sa-part-play" type="button" title="${esc(PART_PLAY_TITLE)}">Play this part</button>`}
           <button class="sa-part-apply" type="button"${unchanged ? " disabled" : ""}>Apply</button>
           <button class="sa-part-cancel" type="button">Cancel</button>
         </div>
-        <p class="sa-part-note">${esc(PART_LISTS_NOTE)} ${esc(PART_PLACE_NOTE)} ${esc(PART_KEYS_NOTE)}</p>
+        ${state.partNote ? `<p class="sa-part-note" role="status">${esc(state.partNote)}</p>` : ""}
+        <p class="sa-part-note">${song ? esc(PART_SONG_NOTE) : `${esc(PART_LISTS_NOTE)} ${esc(PART_PLACE_NOTE)}`} ${esc(PART_KEYS_NOTE)}</p>
       </section>`;
   }
 
@@ -1645,14 +1752,56 @@
     const limits = state && partLimits(state);
     if (!limits) return;
     stopPartPlay(true);
+    state.partNote = "";
     if (state.partDraft) {
       state.partDraft = null;
+    } else if (state.songInfo) {
+      const whole = songLimits(state.songInfo.duration);
+      const from = state.song ? state.song[0] : (whole.total - 15) / 3;
+      const [start, end] = fitSpan(from, state.song ? state.song[1] : from + 15, whole);
+      state.partDraft = { start, end, song: true, total: whole.total };
     } else {
       const [start, end] = fitSpan(...(state.part || PART_DEFAULT), limits);
       state.partDraft = { start, end };
+      if (state.deezerId && state.songInfo === undefined) openSongPicker(state);
     }
     refreshResultsPage();
     activePage?.view?.querySelector?.(state.partDraft ? ".sa-part-span" : ".sa-part-open")?.focus?.();
+  }
+
+  // The song's length from the part service; null when it can't cut parts of this song.
+  async function requestSongInfo(state) {
+    try {
+      const response = await fetchWithTimeout(
+        `${PART_ENDPOINT}?${new URLSearchParams({ id: String(state.deezerId), info: "1" })}`,
+        { cache: "no-store" },
+        15000
+      );
+      const body = await response.json();
+      const duration = Math.floor(Number(body?.duration));
+      return response.ok && body?.ok && duration >= 20 ? { duration } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // The picker opens on the whole song. The part service tells the song's length; when it can't cut
+  // this song (or is down) the picker stays on the 30-second preview, which needs no service.
+  async function openSongPicker(state) {
+    const info = await requestSongInfo(state);
+    if (state !== resultsState || !state.partDraft || state.partDraft.song) return;
+    if (!info) {
+      state.songInfo = false;
+      return;
+    }
+    state.songInfo = info;
+    const whole = songLimits(info.duration);
+    const from = (info.duration - 15) / 3;
+    const [start, end] = fitSpan(from, from + 15, whole);
+    stopPartPlay(true);
+    state.partDraft = { start, end, song: true, total: info.duration };
+    refreshResultsPage();
+    activePage?.view?.querySelector?.(".sa-part-span")?.focus?.();
   }
 
   // part: [start, end] to match that span, null to match the whole preview again.
@@ -1661,6 +1810,7 @@
     if (!state || state.best.status === "offer") return;
     // A part that is playing plays on to its end while its lists load.
     state.part = part;
+    state.song = null;
     state.partDraft = null;
     state.viewChosen = true;
     requestModeBestMatches(state);
@@ -1668,11 +1818,25 @@
     activePage?.view?.querySelector?.(part ? ".sa-part-clear" : ".sa-part-open")?.focus?.();
   }
 
+  // span: [start, end] of the whole song, cut by the part service.
+  function applySongPart(span) {
+    const state = resultsState;
+    if (!state || state.best.status === "offer" || !state.deezerId) return;
+    stopPartPlay(false);
+    state.song = span;
+    state.part = null;
+    state.partDraft = null;
+    state.viewChosen = true;
+    requestModeBestMatches(state);
+    refreshResultsPage(true);
+    activePage?.view?.querySelector?.(".sa-part-clear")?.focus?.();
+  }
+
   // Moves the open picker's span and redraws it in place: rebuilding the page
   // would end a drag and drop keyboard focus.
   function movePartDraft(start, end) {
     const state = resultsState;
-    const limits = state && partLimits(state);
+    const limits = state && draftLimits(state);
     const draft = state?.partDraft;
     if (!draft || !limits) return;
     const [from, to] = fitSpan(start, end, limits);
@@ -1680,7 +1844,7 @@
     draft.start = from;
     draft.end = to;
     const page = activePage?.view;
-    const label = `${spanLabel(state, [from, to])} · ${to - from} s`;
+    const label = `${draftLabel(state, draft)} · ${to - from} s`;
     const span = page?.querySelector?.(".sa-part-span");
     if (span) {
       if (span.style) {
@@ -1696,13 +1860,13 @@
       button.setAttribute?.("aria-pressed", String(Number(button.dataset?.length) === to - from));
     });
     const apply = page?.querySelector?.(".sa-part-apply");
-    if (apply) apply.disabled = sameSpan(state.part, [from, to]);
+    if (apply) apply.disabled = sameSpan(draft.song ? state.song : state.part, [from, to]);
   }
 
   // Arrow keys move the part a step; with Shift they change its length.
   function onPartKey(event) {
     const state = resultsState;
-    const limits = state && partLimits(state);
+    const limits = state && draftLimits(state);
     const draft = state?.partDraft;
     if (!draft || !limits) return;
     const { start, end } = draft;
@@ -1731,12 +1895,12 @@
     let drag = null;
     const seconds = (event) => {
       const box = track.getBoundingClientRect?.();
-      const total = partLimits(resultsState)?.total || 30;
+      const total = draftLimits(resultsState)?.total || 30;
       return box?.width > 0 ? ((event.clientX - box.left) / box.width) * total : 0;
     };
     const move = (event) => {
       const state = resultsState;
-      const limits = state && partLimits(state);
+      const limits = state && draftLimits(state);
       const draft = state?.partDraft;
       if (!drag || !draft || !limits) return;
       const at = seconds(event);
@@ -1884,7 +2048,13 @@
     const play = page.querySelector(".sa-part-play");
     if (play) play.onclick = playPart;
     const apply = page.querySelector(".sa-part-apply");
-    if (apply) apply.onclick = () => applyPart([state.partDraft.start, state.partDraft.end]);
+    if (apply) {
+      apply.onclick = () => {
+        const span = [state.partDraft.start, state.partDraft.end];
+        if (state.partDraft.song) applySongPart(span);
+        else applyPart(span);
+      };
+    }
     const cancel = page.querySelector(".sa-part-cancel");
     if (cancel) cancel.onclick = togglePartPicker;
   }
@@ -2303,7 +2473,11 @@
     let score = 0;
     if (actualTitle === expectedTitle) {
       score += 4;
-    } else if (actualTitle.includes(expectedTitle) || expectedTitle.includes(actualTitle)) {
+    } else if (
+      actualTitle &&
+      (` ${actualTitle} `.includes(` ${expectedTitle} `) ||
+        ` ${expectedTitle} `.includes(` ${actualTitle} `))
+    ) {
       score += 2;
     }
     if (spotifyArtistMatchesExactly(track, result)) score += 4;

@@ -86,6 +86,7 @@ import json
 import math
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -225,8 +226,12 @@ EXCERPT_RETRY_SECONDS = 2  # Retry-After of a 503 for an excerpt
 # the two bodies (docs/ANYSONG_EVAL.md, "A clip of any part of the song").
 EXCERPT_SEED_PLAYLISTS = True
 # A refused POST body up to this size (a 30 s clip as the page would send it is 1.4 MB) is read past, so that the
-# client reads the answer instead of a connection reset; a larger one is left unread and the connection closed.
+# client reads the answer instead of a connection reset. A larger one, or one of unknown length (chunked), is not
+# read: the answer ends the connection, which is half-closed and drained for up to LINGER_SECONDS before it closes
+# (``Handler._linger``), because closing with unread data makes the system send a reset, and a proxy still sending
+# the body then loses the answer (Caddy gave a 502 or an empty reply about half the time).
 POST_SKIM_BYTES = 2 * 2**20
+LINGER_SECONDS = 1.0
 _PART = re.compile(r"(\d{1,2}(?:\.\d{1,6})?)-(\d{1,2}(?:\.\d{1,6})?)")
 
 
@@ -284,6 +289,13 @@ def _lookup_key(artist: str, title: str) -> tuple[str, str]:
     so accents on Latin letters, symbols and a leading "The" are ignored. Lists keep ``song_key``."""
     a, t = song_key(_fold(artist), _fold(title))
     return _LEADING_THE.sub("", a) or a, t
+
+
+@lru_cache(maxsize=1 << 16)
+def _list_key(artist: str, title: str) -> tuple[str, str]:
+    """``song_key`` for the rows of the lists (``AnySong._view``), remembered: every answer, a cached one too, reads
+    the keys of more than a thousand rows."""
+    return song_key(artist, title)
 
 
 @lru_cache(maxsize=1 << 16)
@@ -594,7 +606,8 @@ class AnySong:
                  consensus=None, consensus_quantiles: Sequence[float] | None = None, parts: bool = False,
                  excerpts: bool = False, part_sound_weight: float | None = None,
                  identify_score: float | None = None, durations=None,
-                 excerpt_max_bytes: int = EXCERPT_MAX_BYTES, excerpt_formats: Sequence[str] = ("wav",)):
+                 excerpt_max_bytes: int = EXCERPT_MAX_BYTES, excerpt_formats: Sequence[str] = ("wav",),
+                 prefetch_previews: int = 0):
         self.engine, self.deezer, self.meta, self.keep_previews = engine, deezer, meta, keep_previews
         # Clips of the user's own audio (``excerpt``): the largest upload, the containers that are decoded
         # (``audio.decode_bytes``; WAV alone is read without a decoder library), one clip at a time
@@ -734,6 +747,15 @@ class AnySong:
         self.by_key: dict[tuple[str, str], tuple[int, ...]] = {key: tuple(ids) for key, ids in releases.items()}
         # ISRC -> Deezer id answered by Deezer's ISRC lookup (``resolve_isrc``).
         self.isrcs = LRU(cache_size * 4)
+        # Previews downloaded ahead of a click (``_prefetch``): the songs being fetched now, and when each file this
+        # process downloaded arrived (deleted after ``PREFETCH_KEEP_SECONDS`` unless a request used it).
+        self.prefetch_previews = max(0, int(prefetch_previews))
+        self._prefetcher = (ThreadPoolExecutor(max_workers=2, thread_name_prefix="anysong-prefetch")
+                            if self.prefetch_previews else None)
+        self._prefetching: set[int] = set()
+        self._prefetched: dict[int, float] = {}
+        # Requests reading a song's downloaded preview now (``_preview``).
+        self._preview_users: dict[int, int] = {}
 
     def _count(self, kind: str) -> None:
         with self._lock:
@@ -758,6 +780,7 @@ class AnySong:
                      "live": self.dissector is not None, "graded": self.stems.calib is not None,
                      "dissected": dissected}
         blend = getattr(self.engine, "blend", None)
+        resident = getattr(self.engine, "resident", None)
         return {"ok": True, "device": self.engine.device,
                 "channels": {name: len(ix) for name, ix in self.engine.indexes.items()},
                 "cached_results": len(self.results), "served": served, "scene": scene, "tempo": tempo,
@@ -766,6 +789,7 @@ class AnySong:
                 "popularity": None if self.popularity is None else {"songs": len(self.popularity)},
                 "consensus": None if self.consensus is None else self.consensus.info(),
                 "host_tables": list(getattr(self.engine, "host_tables", ())),
+                "resident_host_tables": None if resident is None else resident.info(),
                 "match_quantiles": "custom" if self.custom_match_quantiles else "default",
                 "language_search": self.language_rows is not None,
                 "language_detector": None if self.language_detector is None else detections,
@@ -803,9 +827,56 @@ class AnySong:
         q = " ".join(q.split())
         if not q or len(q) > 200:
             raise ApiError(400, "q must be 1-200 characters")
+        hits = self._tracks(q, limit)
+        self._prefetch(hits)
         return {"query": q, "tracks": [{name: hit[name] for name in _CARD_FIELDS}
                                        | {"in_catalog": self.engine.indexed(hit["id"])}
-                                       for hit in self._tracks(q, limit)]}
+                                       for hit in hits]}
+
+    PREFETCH_KEEP_SECONDS = 300.0  # a preview fetched ahead is deleted after this if no request used it
+    PREFETCH_BACKLOG = 8  # downloads waiting or running at once, at most: more searches queue nothing
+
+    def _prefetch(self, hits: Sequence[dict]) -> None:
+        """Download in the background, without the GPU, the previews of the first ``prefetch_previews`` hits that a
+        click would have to fetch: not in the catalog, not already answered, with the preview URL the search
+        brought in. The second or so a new song's preview takes is then spent while the listener is choosing."""
+        if not self.prefetch_previews:
+            return
+        self._reap_prefetched()
+        for hit in hits[:self.prefetch_previews]:
+            tid = hit["id"]
+            info = self.known.get(tid)
+            if not hit["has_preview"] or not info or self.engine.indexed(tid) or self.results.get(tid) is not None:
+                continue
+            with self._lock:
+                if (tid in self._prefetched or tid in self._prefetching
+                        or len(self._prefetching) >= self.PREFETCH_BACKLOG):
+                    continue
+                self._prefetching.add(tid)
+            self._prefetcher.submit(self._prefetch_one, tid, info)
+
+    def _prefetch_one(self, tid: int, info: dict) -> None:
+        owned = False
+        try:
+            existed = self.deezer.preview_path(tid).exists()
+            owned = self.deezer.fetch_preview(tid, info) is not None and not existed and not self.keep_previews
+        except Exception:  # noqa: BLE001 - a click fetches the song again and reports what went wrong
+            pass
+        with self._lock:
+            self._prefetching.discard(tid)
+            # Not one that a click is using or has used and deleted by now.
+            if owned and tid not in self._preview_users and self.deezer.preview_path(tid).exists():
+                self._prefetched[tid] = time.monotonic()
+
+    def _reap_prefetched(self) -> None:
+        """Delete the files this process fetched ahead that nobody asked for (``_preview`` deletes the used ones)."""
+        now = time.monotonic()
+        with self._lock:
+            old = [tid for tid, at in self._prefetched.items()
+                   if now - at > self.PREFETCH_KEEP_SECONDS and tid not in self._preview_users]
+            for tid in old:
+                del self._prefetched[tid]
+                self.deezer.preview_path(tid).unlink(missing_ok=True)
 
     def _catalog_release(self, key: tuple[str, str], version: set[str], tags: frozenset[str]) -> int | None:
         """The indexed release of song ``key`` with the requested version words and content tags, if any."""
@@ -1089,7 +1160,13 @@ class AnySong:
             fut = self._flight.get(key)
             owner = fut is None
             if owner:
-                fut = self._flight[key] = Future()
+                # The first request may have finished since the look at the cache above.
+                res = self.results.get(key)
+                if res is None:
+                    fut = self._flight[key] = Future()
+        if res is not None:
+            self._count("cached")
+            return self._view(res, k, dedupe, cached=True, lang_mode=lang_mode, scene=scene, part=part)
         if not owner:
             try:
                 res = fut.result(timeout=self.follower_timeout)
@@ -1398,6 +1475,30 @@ class AnySong:
         finally:
             self.gpu.release()
 
+    @contextmanager
+    def _preview(self, track_id: int, info: dict) -> Iterator[Path]:
+        """The song's downloaded preview for the length of the block. Requests for one song share the file (two parts
+        of it, or its lists and its dissection); the last one to finish deletes it, unless previews are kept."""
+        with self._lock:
+            self._preview_users[track_id] = self._preview_users.get(track_id, 0) + 1
+        path = None
+        try:
+            try:
+                path = self.deezer.fetch_preview(track_id, info)
+            except RuntimeError as exc:
+                raise ApiError(502, "preview download failed") from exc
+            if path is None:
+                raise ApiError(404, "no preview available for this track")
+            yield path
+        finally:
+            with self._lock:  # deleted under the lock, so that no new user is handed a file about to go
+                self._preview_users[track_id] -= 1
+                if not self._preview_users[track_id]:
+                    del self._preview_users[track_id]
+                    self._prefetched.pop(track_id, None)
+                    if path is not None and not self.keep_previews:
+                        path.unlink(missing_ok=True)
+
     def _live(self, track_id: int, part: Mapping[str, Sequence[int]] | None = None):
         timings: dict[str, float] = {}
         info = self.known.get(track_id)
@@ -1418,36 +1519,28 @@ class AnySong:
             query["artist_id"] = artist_id
             self._start_related(artist_id)
         t = time.perf_counter()
-        try:
-            path = self.deezer.fetch_preview(track_id, info)
-        except RuntimeError as exc:
-            raise ApiError(502, "preview download failed") from exc
-        if path is None:
-            raise ApiError(404, "no preview available for this track")
-        timings["fetch"] = (time.perf_counter() - t) * 1000
         clip22 = excerpt = None
         detect = self.language_detector is not None and self.languages.language(track_id) == "unknown"
-        try:
-            clips, t_decode = self.engine.decode(path)
-            if self.vibe and self.tracker is not None:
-                t = time.perf_counter()
-                try:
-                    clip22 = decode22(path)
-                except Exception:  # noqa: BLE001 - an unknown seed tempo lets every song pass the tempo gate
-                    clip22 = None
-                timings["decode_tempo"] = (time.perf_counter() - t) * 1000
-            if detect:
-                t = time.perf_counter()
-                try:
-                    excerpt = self.language_detector.excerpt(path)
-                except Exception:  # noqa: BLE001 - without a detected language the seed is placed as before
-                    self._detection("failed")
-                timings["decode_language"] = (time.perf_counter() - t) * 1000
-        except Exception as exc:
-            raise ApiError(422, "could not decode the preview") from exc
-        finally:
-            if not self.keep_previews:
-                Path(path).unlink(missing_ok=True)
+        with self._preview(track_id, info) as path:
+            timings["fetch"] = (time.perf_counter() - t) * 1000
+            try:
+                clips, t_decode = self.engine.decode(path)
+                if self.vibe and self.tracker is not None:
+                    t = time.perf_counter()
+                    try:
+                        clip22 = decode22(path)
+                    except Exception:  # noqa: BLE001 - an unknown seed tempo lets every song pass the tempo gate
+                        clip22 = None
+                    timings["decode_tempo"] = (time.perf_counter() - t) * 1000
+                if detect:
+                    t = time.perf_counter()
+                    try:
+                        excerpt = self.language_detector.excerpt(path)
+                    except Exception:  # noqa: BLE001 - without a detected language the seed is placed as before
+                        self._detection("failed")
+                    timings["decode_language"] = (time.perf_counter() - t) * 1000
+            except Exception as exc:
+                raise ApiError(422, "could not decode the preview") from exc
         timings |= t_decode
         raw, timings, t_search, vibe, sonic, detected, consensus = self._search_live(
             query, lambda: self.engine.embed_clips(clips), [track_id], clip22, excerpt, timings, part)
@@ -1673,12 +1766,14 @@ class AnySong:
             self.dissected["live"] += 1
         return row, "live", (time.perf_counter() - t) * 1000
 
-    def _stem_preview(self, track_id: int) -> tuple[Path, bool]:
-        """The song's 30 s preview and whether it is a temporary download."""
+    @contextmanager
+    def _stem_preview(self, track_id: int) -> Iterator[Path]:
+        """The song's 30 s preview for the length of the block: the catalog's file, or a download (``_preview``)."""
         if self.catalog_previews is not None:
             path = self.catalog_previews / f"{track_id % 1000:03d}" / f"{track_id}.mp3"
             if path.is_file():
-                return path, False
+                yield path
+                return
         info = self.known.get(track_id)
         if info is None:
             try:
@@ -1687,26 +1782,18 @@ class AnySong:
                 raise ApiError(502, "track lookup failed") from exc
         if not info or info.get("id") is None:
             raise ApiError(404, "unknown track")
-        try:
-            path = self.deezer.fetch_preview(track_id, info)
-        except RuntimeError as exc:
-            raise ApiError(502, "preview download failed") from exc
-        if path is None:
-            raise ApiError(404, "no preview available for this track")
-        return Path(path), True
+        with self._preview(track_id, info) as path:
+            yield path
 
     def _dissect_live(self, track_id: int) -> dict[str, np.ndarray]:
         if not self.pending.acquire(blocking=False):
             raise ApiError(503, "busy, retry shortly")
         try:
-            path, temporary = self._stem_preview(track_id)
-            try:
-                mixes = stemlib.decode_stereo(path)[None]
-            except Exception as exc:
-                raise ApiError(422, "could not decode the preview") from exc
-            finally:
-                if temporary and not self.keep_previews:
-                    path.unlink(missing_ok=True)
+            with self._stem_preview(track_id) as path:
+                try:
+                    mixes = stemlib.decode_stereo(path)[None]
+                except Exception as exc:
+                    raise ApiError(422, "could not decode the preview") from exc
             try:
                 with self._gpu({}):
                     try:
@@ -1741,7 +1828,7 @@ class AnySong:
                 artist, title = self.meta.get(tid, (None, None))
                 key: Hashable = ("id", tid)
                 if dedupe and title is not None:
-                    key = song_key(artist, title)
+                    key = _list_key(artist, title)
                     if key == qkey or key in order:
                         continue
                     if qown is not None and not (qplain and artist.isascii() and title.isascii()) \
@@ -2494,19 +2581,26 @@ class Handler(BaseHTTPRequestHandler):
         declared length (411 without one or with chunked encoding, 413 over ``excerpt_max_bytes``), the parameters
         (400), the client's excerpt budget (429) and that no other clip is in work (503). Then the body is read
         against a deadline (408), the song it is said to be from is looked up, and ``AnySong.excerpt`` decodes it
-        (415 for what is not accepted audio, 422 for a clip that cannot be used) and ranks. The access log gets the
-        path and the status, never the query string; nothing of the clip is written anywhere."""
+        (415 for what is not accepted audio, 422 for a clip that cannot be used) and ranks. A refusal that leaves a
+        body over ``POST_SKIM_BYTES``, or a chunked one, unread ends the connection with its answer (``_linger``).
+        The access log gets the path and the status, never the query string; nothing of the clip is written
+        anywhere."""
         url = urlsplit(self.path)
         svc = self.server.service
         self._hide_query(url.path)
         length = self.headers.get("Content-Length", "")
         unread = int(length) if length.isdigit() else 0
+        chunked = bool(self.headers.get("Transfer-Encoding"))  # a body of unknown length, never read
         if url.path != "/api/anysong/excerpt" or not svc.excerpts:
             # Nothing else takes a body, and without --excerpts nothing does: the body is not read
             # (``POST_SKIM_BYTES``).
-            if unread <= POST_SKIM_BYTES:
+            close = chunked or unread > POST_SKIM_BYTES
+            if not close:
                 self._discard(unread)
-            return self._send(404, {"ok": False, "error": "not found"}, close=unread > POST_SKIM_BYTES)
+            self._send(404, {"ok": False, "error": "not found"}, close=close)
+            if close:
+                self._linger()
+            return
         try:
             try:
                 params = parse_qs(url.query, max_num_fields=9)
@@ -2549,14 +2643,19 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as exc:
             with svc._lock:
                 svc.excerpt_refused[exc.status] = svc.excerpt_refused.get(exc.status, 0) + 1
-            close = unread > POST_SKIM_BYTES or exc.status == 408
+            close = chunked or unread > POST_SKIM_BYTES or exc.status == 408
             if unread and not close:
                 self._discard(unread)
             retry = {429: self.server.excerpt_retry, 503: EXCERPT_RETRY_SECONDS}.get(exc.status)
             self._send(exc.status, {"ok": False, "error": exc.message}, close=close, retry_after=retry)
+            if close:
+                self._linger()
         except Exception:
             traceback.print_exc()
-            self._send(500, {"ok": False, "error": "internal error"}, close=bool(unread))
+            close = chunked or bool(unread)
+            self._send(500, {"ok": False, "error": "internal error"}, close=close)
+            if close:
+                self._linger()
 
     def _read_body(self, length: int) -> bytes:
         """The request body, read against a deadline of ``EXCERPT_READ_SECONDS`` for all of it: an upload that
@@ -2594,6 +2693,21 @@ class Handler(BaseHTTPRequestHandler):
                 unread -= len(chunk)
         except OSError:
             self.close_connection = True
+
+    def _linger(self) -> None:
+        """After an answer that ends the connection with (part of) the request body still on it: half-close it, so
+        the client sees the answer end, then read and drop what still arrives until the client closes or
+        ``LINGER_SECONDS`` pass. Closed at once, the system would answer the unread data with a reset, which can
+        reach a proxy that is still sending the body before it has read the answer (``POST_SKIM_BYTES``)."""
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + LINGER_SECONDS
+            while (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                if not self.connection.recv(65536):
+                    break
+        except OSError:  # the time is up (a timeout is one), or the client is gone
+            pass
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -2685,7 +2799,7 @@ def main(argv: list[str] | None = None) -> None:
     import torch
 
     from .deezer import Deezer
-    from .serve import CHANNELS, Engine, load_meta
+    from .serve import CHANNELS, RESIDENT_RESERVE, Engine, RowFile, load_meta, resident_host_tables
 
     p = argparse.ArgumentParser(prog="anysong-api")
     p.add_argument("--index", required=True, help="index_build output or a shard directory (see serve)")
@@ -2717,6 +2831,14 @@ def main(argv: list[str] | None = None) -> None:
                    help="tables kept in host memory (the file cache) and read block by block for each request "
                         "instead of living on the GPU, with the same results: a channel's stage-1 projections "
                         "(built indexes only), 'head' = the --blend-head table. For cards the tables do not fit")
+    p.add_argument("--resident-host-tables", type=float, default=0, metavar="GB",
+                   help="hold the --host-tables tables and the streamed consensus windows whole in this process's "
+                        "memory, read once at start and page-locked for CUDA, up to this many GB in all, instead of "
+                        "reading their files for every request (the same results; a table that does not fit, or "
+                        "fails to load, streams as before; 0: off)")
+    p.add_argument("--resident-reserve-gb", type=float, default=RESIDENT_RESERVE / 1e9,
+                   help="memory that must stay available after each resident table (default %(default)g GB); a "
+                        "table that would leave less streams")
     p.add_argument("--vram-cap-gb", type=float, default=None,
                    help="testing: cap this process's CUDA memory (torch.cuda.set_per_process_memory_fraction), so "
                         "a profile meant for a smaller card fails loudly when it overshoots")
@@ -2729,6 +2851,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--similar-per-min", type=float, default=20)
     p.add_argument("--max-pending", type=int, default=8)
     p.add_argument("--cache-size", type=int, default=4096)
+    p.add_argument("--prefetch-previews", type=int, default=3,
+                   help="download the previews of the first N search hits a click would have to fetch, in the "
+                        "background (0: off)")
     p.add_argument("--learn-queue", type=Path, default=None,
                    help="append songs answered live (Deezer track and artist ids, UTC day) for anysong.crawl")
     p.add_argument("--ranker", type=Path, default=None,
@@ -2854,6 +2979,10 @@ def main(argv: list[str] | None = None) -> None:
     for channel in args.host_tables:
         if channel != "head" and not (Path(args.index) / channel / "meta.json").exists():
             p.error(f"--host-tables {channel} needs a built {channel} index (index_build)")
+    if args.resident_host_tables < 0 or args.resident_reserve_gb < 0:
+        p.error("--resident-host-tables and --resident-reserve-gb cannot be negative")
+    if args.resident_host_tables and not (args.host_tables or args.consensus_windows == "stream"):
+        p.error("--resident-host-tables needs --host-tables or --consensus-windows stream")
     if args.vram_cap_gb is not None and args.device.startswith("cuda"):
         card = torch.device(args.device).index or 0
         torch.cuda.set_per_process_memory_fraction(
@@ -2868,8 +2997,12 @@ def main(argv: list[str] | None = None) -> None:
 
     scratch = args.preview_dir or Path(tempfile.mkdtemp(prefix="anysong-"))
     t = time.perf_counter()
+    # Before any table is made: the stage-1 projections (Engine), the head table (Blend) and the consensus windows.
+    resident = resident_host_tables(int(args.resident_host_tables * 1e9), int(args.resident_reserve_gb * 1e9)) \
+        if args.resident_host_tables else None
     engine = Engine(args.index, args.channels, args.device, candidates=args.candidates, hub_alpha=args.hub_alpha,
                     half_stage1=args.half_stage1, host_proj=[t for t in args.host_tables if t != "head"])
+    engine.resident = resident
     if args.blend_head is not None:
         from .blend import WEIGHTS, Blend
 
@@ -2955,6 +3088,10 @@ def main(argv: list[str] | None = None) -> None:
             scene=scene,
             sound_weight=SOUND_WEIGHT if args.consensus_sound_weight is None else args.consensus_sound_weight,
             sound_cap=SOUND_CAP if args.consensus_sound_cap is None else args.consensus_sound_cap)
+        # The sonic index's exact re-scoring reads rows of this same file: from the resident table, not the disk.
+        sonic_rows = getattr(engine.indexes["sonic"], "full", None)
+        if consensus.streamed and isinstance(sonic_rows, RowFile) and sonic_rows.hold(consensus.windows):
+            print("sonic exact re-scoring: rows from the resident sonic/full.npy", flush=True)
         engine.load_secs["consensus"] = round(time.perf_counter() - t_consensus, 2)
     service = AnySong(engine, Deezer(scratch), meta, args.cache_size, args.max_pending,
                       languages=languages, scene=scene, tempo=tempo, tracker=tracker,
@@ -2972,6 +3109,7 @@ def main(argv: list[str] | None = None) -> None:
                       parts=args.parts, excerpts=args.excerpts, part_sound_weight=args.part_sound_weight,
                       identify_score=args.identify_score, durations=durations,
                       excerpt_max_bytes=int(args.excerpt_max_mb * 2**20), excerpt_formats=args.excerpt_formats,
+                      prefetch_previews=args.prefetch_previews,
                       **_overall_scales(args.overall))
     server = Server((args.host, args.port), service, args.search_per_min, args.similar_per_min,
                     args.cors_origin, args.client_ip_header, dissect_per_min=args.dissect_per_min,
