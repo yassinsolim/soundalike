@@ -79,6 +79,8 @@ class MainActivity : ComponentActivity() {
     private fun Screens() {
         var screen by rememberSaveable { mutableStateOf(if (app.settings.guideSeen) Screen.HOME else Screen.GUIDE) }
         if (incomingSearch != null && screen != Screen.HOME) screen = Screen.HOME
+        // The screen outlives the process but the request doesn't: without one, results would load forever.
+        if (screen == Screen.RESULTS && model.request == null) screen = Screen.HOME
         BackHandler(enabled = screen != Screen.HOME) { screen = Screen.HOME }
 
         fun find(request: Request) {

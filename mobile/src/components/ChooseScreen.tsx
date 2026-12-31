@@ -1,5 +1,5 @@
 import { Image } from "expo-image";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import type { CatalogTrack, SharedTrack } from "../lib/types";
 import { theme } from "../theme";
@@ -13,7 +13,7 @@ type Props = {
 
 export function ChooseScreen({ shared, matches, onPick, onCancel }: Props) {
   return (
-    <View style={styles.wrap}>
+    <ScrollView style={styles.wrap} contentContainerStyle={styles.content}>
       <Pressable
         onPress={onCancel}
         style={styles.back}
@@ -66,12 +66,13 @@ export function ChooseScreen({ shared, matches, onPick, onCancel }: Props) {
           </Text>
         </Pressable>
       ))}
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   wrap: { flex: 1 },
+  content: { paddingBottom: theme.space },
   back: { paddingHorizontal: theme.space, paddingVertical: 10 },
   backText: { color: theme.accent, fontSize: 15, fontWeight: "600" },
   shared: {

@@ -349,7 +349,7 @@ def _complete_counts(
         interaction = rating["interaction_ms"]
         if (
             rating["similarity"]
-            not in {"not_similar", "somewhat_similar", "very_similar"}
+            not in ("not_similar", "somewhat_similar", "very_similar")
             or (
                 score is not None
                 and (
@@ -377,7 +377,7 @@ def _complete_counts(
         interaction = rating["interaction_ms"]
         if (
             rating["whole_list_coherence"]
-            not in {"not_coherent", "somewhat_coherent", "very_coherent"}
+            not in ("not_coherent", "somewhat_coherent", "very_coherent")
             or isinstance(unrelated, bool)
             or not isinstance(unrelated, int)
             or not 0 <= unrelated <= 3

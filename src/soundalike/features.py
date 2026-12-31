@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List
 
@@ -75,6 +76,6 @@ class FeatureConfig:
         if self.metric not in ("euclidean", "cosine"):
             raise ValueError("metric must be 'euclidean' or 'cosine'")
         for name, w in self.weights.items():
-            if w < 0:
-                raise ValueError(f"Weight for '{name}' must be non-negative.")
+            if not (math.isfinite(w) and w >= 0):  # NaN would make every distance NaN
+                raise ValueError(f"Weight for '{name}' must be a non-negative number.")
         return self

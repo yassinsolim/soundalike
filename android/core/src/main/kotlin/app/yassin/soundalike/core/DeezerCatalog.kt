@@ -48,12 +48,17 @@ class DeezerCatalog(private val http: Http) {
         }.awaitAll()
     }
 
-    /** Song search for the in-app search box. */
+    /** Song search for the in-app search box. A failed search throws, so it is not mistaken for "no such song". */
     suspend fun search(text: String, limit: Int = 12): List<Seed> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return emptyList()
         val url = urlWithQuery("https://api.deezer.com/search", mapOf("q" to trimmed.take(120), "limit" to limit.toString()))
-        val rows = parseJsonObject(http.get(url, 10_000).body)?.objects("data").orEmpty()
+        val response = http.get(url, 10_000).orThrowIfUnavailable()
+        val answer = parseJsonObject(response.body)?.takeIf { response.status == 200 } ?: throw SoundalikeError.Server(response.status)
+        // Deezer reports its own errors with status 200; code 4 is its request quota.
+        if (answer.obj("error")?.long("code") == 4L) throw SoundalikeError.RateLimited(null)
+        if ("error" in answer) throw SoundalikeError.Server(response.status)
+        val rows = answer.objects("data")
         val seen = HashSet<String>()
         return rows.mapNotNull { row ->
             val title = row.string("title") ?: return@mapNotNull null

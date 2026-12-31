@@ -10,9 +10,10 @@ import argparse
 import json
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import IO, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
@@ -827,23 +828,34 @@ def _model_arrays(
     }
 
 
-def _write_npz_exclusive(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+@contextmanager
+def _exclusive_output(path: Path, mode: str, **options: object) -> Iterator[IO]:
+    """A new file at ``path``, removed again when writing it fails.
+
+    A truncated file left behind would make every retry refuse to overwrite it.
+    """
     destination = Path(path).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("xb") as handle:
+    handle = destination.open(mode, **options)
+    try:
+        with handle:
+            yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+
+
+def _write_npz_exclusive(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    with _exclusive_output(path, "xb") as handle:
         np.savez_compressed(handle, **arrays)
-        handle.flush()
-        os.fsync(handle.fileno())
 
 
 def _write_json_exclusive(path: Path, document: Mapping[str, object]) -> None:
-    destination = Path(path).absolute()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("x", encoding="utf-8", newline="\n") as handle:
+    with _exclusive_output(path, "x", encoding="utf-8", newline="\n") as handle:
         json.dump(document, handle, ensure_ascii=False, indent=2, sort_keys=True)
         handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
 
 
 def _read_json(path: Path, label: str) -> Mapping[str, object]:

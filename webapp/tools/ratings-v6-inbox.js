@@ -1,5 +1,5 @@
 import { get as storageGet, list as storageList } from "../server/storage.js";
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -8,6 +8,7 @@ import {
   V6_BLOB_PREFIX,
   parseV6StoredRecordBytes,
 } from "../server/ratings-v6.js";
+import { storeInboxFile } from "./inbox-file.js";
 
 const PATHNAME =
   /^human-ratings\/development-v6-ranking-v1\/(v6-session-[a-f0-9]{24})\/([a-f0-9]{64})\.json$/;
@@ -96,17 +97,13 @@ export async function downloadV6(
       }
       parseV6StoredRecordBytes(bytes, blob.pathname);
       const destination = await destinationFor(root, match[1], match[2]);
-      try {
-        await writeFile(destination, bytes, { flag: "wx", mode: 0o600 });
-        downloaded += 1;
-      } catch (error) {
-        if (error?.code !== "EEXIST") throw error;
-        const local = await readFile(destination);
-        if (!local.equals(bytes)) {
-          throw new Error("An existing V6 inbox file failed integrity comparison.");
-        }
-        existing += 1;
-      }
+      const stored = await storeInboxFile(
+        destination,
+        bytes,
+        "An existing V6 inbox file failed integrity comparison.",
+      );
+      if (stored === "existing") existing += 1;
+      else downloaded += 1;
     }
     if (page.hasMore && typeof page.cursor !== "string") {
       throw new Error("Private V6 inbox listing omitted its continuation cursor.");
