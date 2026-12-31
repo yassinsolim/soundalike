@@ -23,6 +23,15 @@ def test_norm_strips_accents_and_features():
     assert _norm("  MiXeD  Case ") == "mixed case"
 
 
+def test_norm_keeps_every_script_and_whole_parenthesized_titles():
+    assert _norm("群青") == "群青"
+    assert _norm("Группа крови") != _norm("夜に駆ける") != ""
+    assert _norm("Røyksopp") == "royksopp"
+    assert _norm("Don’t Stop") == "don't stop"
+    assert _norm("(Nice Dream)") == "(nice dream)"
+    assert _norm("★") == "★"
+
+
 def test_split_text_query_formats():
     assert _split_text_query("Plastic Love — Mariya Takeuchi") == ("Plastic Love", "Mariya Takeuchi")
     assert _split_text_query("money machine - 100 gecs") == ("money machine", "100 gecs")
