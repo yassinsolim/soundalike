@@ -22,6 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
+from .._files import atomic_write
 from .collect import TrackEntry
 
 
@@ -104,7 +105,8 @@ def precompute_from_paths(entries: List[TrackEntry], spec_dir: Path, progress=pr
             continue
         try:
             spec = log_mel_full(load_audio(entry.preview_url, cfg.sample_rate), cfg)
-            np.save(out, spec)
+            with atomic_write(out) as handle:
+                np.save(handle, spec)
             available += 1
         except (ValueError, RuntimeError, FileNotFoundError) as exc:
             progress(f"  skip {entry.title}: {type(exc).__name__}")

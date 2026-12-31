@@ -1,6 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Crypto from "expo-crypto";
 
+import { fetchWithTimeout } from "./api";
 import {
   FEEDBACK_ENDPOINT,
   FEEDBACK_LANGUAGE_POLICY,
@@ -8,6 +9,7 @@ import {
   FEEDBACK_SOURCE,
   FEEDBACK_SURVEY_VERSION,
   HOSTED_API_VERSION,
+  PRIMARY_TIMEOUT_MS,
 } from "./config";
 import type {
   FeedbackReason,
@@ -77,17 +79,22 @@ export async function submitFeedback(
   reasons: FeedbackReason[],
   note: string
 ): Promise<boolean> {
-  const payload = buildFeedbackPayload(set, selection, reasons, note, {
-    install: await installNonce(),
-    session: sessionNonce,
-  });
   try {
-    const response = await fetch(FEEDBACK_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+    const payload = buildFeedbackPayload(set, selection, reasons, note, {
+      install: await installNonce(),
+      session: sessionNonce,
     });
-    return response.ok;
+    return await fetchWithTimeout(
+      FEEDBACK_ENDPOINT,
+      PRIMARY_TIMEOUT_MS,
+      (response) => response.ok,
+      undefined,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
   } catch {
     return false;
   }

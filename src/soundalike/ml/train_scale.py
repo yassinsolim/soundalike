@@ -44,6 +44,10 @@ def _stratified_split(entries: List[TrackEntry], val_frac=0.1, test_frac=0.1, se
     for _genre, items in by_genre.items():
         items = list(items)
         rng.shuffle(items)
+        # Unlabeled tracks can't be evaluated -> use them all for training only (as in train_fast).
+        if _genre == "unlabeled":
+            train += items
+            continue
         n = len(items)
         n_test = int(n * test_frac)
         n_val = int(n * val_frac)
@@ -117,6 +121,8 @@ def train_scale(
         num_workers=num_workers, pin_memory=True, persistent_workers=num_workers > 0,
         worker_init_fn=_worker_init if num_workers > 0 else None,
     )
+    if len(loader) == 0:  # drop_last: every epoch would be empty and the random encoder would be saved
+        raise ValueError(f"{len(train_ds)} training tracks do not fill one batch of {batch_size}; lower the batch size.")
 
     device = _device()
     mem = torch.channels_last if device == "cuda" else torch.contiguous_format

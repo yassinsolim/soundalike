@@ -123,6 +123,22 @@ def test_same_artist_is_allowed_unless_explicitly_excluded():
     assert all(item.artist.casefold() != "x" for item in excluded)
 
 
+def test_excluding_an_artist_keeps_longer_names_that_contain_it():
+    idx = _toy_index()
+    idx.artists[1] = "Steve Lacy"
+    idx.artists[2] = "Gwen Stefani, Eve"
+    rec = DeepVibeRecommender(idx, enhance=False)
+
+    out = rec.recommend(
+        idx.neural[0], VibeFeatures.from_vector(idx.vibe[0]), n=4,
+        exclude_ids={1}, exclude_artist="Eve",
+    )
+
+    ids = {item.track_id for item in out}
+    assert int(idx.track_ids[1]) in ids
+    assert int(idx.track_ids[2]) not in ids
+
+
 def test_stable_sonic_preserves_head_and_changes_tail():
     rng = np.random.default_rng(31)
     count = 30

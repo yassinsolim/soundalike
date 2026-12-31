@@ -809,7 +809,12 @@ export function createDispatchHandler(
       request.url || "/api/ratings",
       "http://localhost",
     ).searchParams.get("__soundalike_handler");
-    const loader = loaders[route];
+    // Only own keys may select a loader: "__proto__" or "constructor" in the
+    // query string otherwise resolves to an inherited member and crashes.
+    const loader =
+      typeof route === "string" && Object.hasOwn(loaders, route)
+        ? loaders[route]
+        : undefined;
     if (!loader) return legacyHandler(request, response);
     const handler = await loader();
     return handler(request, response);

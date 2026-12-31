@@ -24,7 +24,14 @@ class SimilarTrack:
 
 
 class LastFmError(RuntimeError):
-    pass
+    """A Last.fm request failed. ``code`` is Last.fm's own error number, if any."""
+
+    def __init__(self, message: str, code: Optional[int] = None):
+        super().__init__(message)
+        self.code = code
+
+
+TRACK_NOT_FOUND = 6
 
 
 class LastFmClient:
@@ -36,11 +43,23 @@ class LastFmClient:
 
     def _get(self, method: str, **params) -> dict:
         query = {"method": method, "api_key": self.api_key, "format": "json", **params}
-        response = self.session.get(API_ROOT, params=query, timeout=30)
-        response.raise_for_status()
-        data = response.json()
+        # requests' own messages contain the full URL, including the API key, so
+        # they are never passed on.
+        try:
+            response = self.session.get(API_ROOT, params=query, timeout=30)
+        except requests.RequestException as exc:
+            raise LastFmError(f"Could not reach Last.fm ({type(exc).__name__}).") from None
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        # Errors arrive as a JSON body, usually with a 4xx status.
         if isinstance(data, dict) and "error" in data:
-            raise LastFmError(f"Last.fm error {data['error']}: {data.get('message', '')}")
+            raise LastFmError(
+                f"Last.fm error {data['error']}: {data.get('message', '')}", data["error"]
+            )
+        if not response.ok or not isinstance(data, dict):
+            raise LastFmError(f"Last.fm replied with HTTP {response.status_code}.")
         return data
 
     def similar_tracks(

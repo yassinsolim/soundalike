@@ -23,7 +23,9 @@ swapping in a freshly trained encoder) costs nothing extra.
 
 from __future__ import annotations
 
+import re
 import time
+import unicodedata
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable, List, Optional
@@ -31,9 +33,16 @@ from typing import Callable, List, Optional
 import numpy as np
 import requests
 
+from .._files import atomic_write
 from ..audio.previews import DeezerClient
 from ..audio.vibe import vibe_from_file
 from .spectrogram import SpectrogramConfig, _fit_frames, load_audio, log_mel_full
+
+
+def _letters_and_digits(text: str) -> str:
+    """Lowercase letters and digits of any script, or the text itself if it has none."""
+    text = text.lower()
+    return "".join(c for c in text if unicodedata.category(c)[0] in "LMN") or text.strip()
 
 
 class SpecCache:
@@ -68,22 +77,23 @@ class SpecCache:
     def save(self, path: Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(
-            path,
-            track_ids=np.asarray(self.track_ids, dtype=np.int64),
-            titles=np.asarray(self.titles, dtype=str),
-            artists=np.asarray(self.artists, dtype=str),
-            specs=np.asarray(self.specs, dtype=np.float16),
-            vibe=np.asarray(self.vibe, dtype=np.float32),
-        )
+        with atomic_write(path) as handle:
+            np.savez(
+                handle,
+                track_ids=np.asarray(self.track_ids, dtype=np.int64),
+                titles=np.asarray(self.titles, dtype=str),
+                artists=np.asarray(self.artists, dtype=str),
+                specs=np.asarray(self.specs, dtype=np.float16),
+                vibe=np.asarray(self.vibe, dtype=np.float32),
+            )
 
     @classmethod
     def load(cls, path: Path) -> "SpecCache":
-        d = np.load(Path(path), allow_pickle=True)
-        return cls(
-            track_ids=d["track_ids"], titles=d["titles"], artists=d["artists"],
-            specs=list(d["specs"]), vibe=list(d["vibe"]),
-        )
+        with np.load(Path(path), allow_pickle=True) as d:
+            return cls(
+                track_ids=d["track_ids"], titles=d["titles"], artists=d["artists"],
+                specs=list(d["specs"]), vibe=list(d["vibe"]),
+            )
 
     def deduped(self) -> "SpecCache":
         """Return a copy with near-duplicate tracks removed.
@@ -93,8 +103,6 @@ class SpecCache:
         uploads. Those clutter recommendations (a seed matches five copies of one
         song), so we collapse to one row per normalized (title, artist) key.
         """
-        import re
-
         def norm(title: str, artist: str) -> str:
             t = title.lower()
             t = re.sub(r"\((feat|ft|with)[^)]*\)", "", t)
@@ -104,9 +112,7 @@ class SpecCache:
                 r"edit|demo|mono|stereo|deluxe|bonus)\b[^)\]]*[)\]]?.*",
                 "", t,
             )
-            t = re.sub(r"[^a-z0-9]", "", t)
-            a = re.sub(r"[^a-z0-9]", "", artist.lower())
-            return f"{t}|{a}"
+            return f"{_letters_and_digits(t)}|{_letters_and_digits(artist)}"
 
         seen: set = set()
         out = SpecCache()
@@ -157,8 +163,10 @@ def harvest_to_cache(
         if not aid:
             continue
         artist_ids.add(aid)
-        for rid in client.related_artists(aid, related_per_seed):
-            artist_ids.add(int(rid))
+        try:
+            artist_ids.update(client.related_artists(aid, related_per_seed))
+        except (requests.RequestException, RuntimeError):
+            pass  # keep the seed artist itself
         time.sleep(0.1)
     progress(f"Expanded to {len(artist_ids)} artists (incl. related).")
 
