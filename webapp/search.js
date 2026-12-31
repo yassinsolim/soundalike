@@ -286,11 +286,25 @@
     input.removeAttribute("aria-activedescendant");
   }
 
+  // Says something in the list's place, for a search with nothing to pick.
+  function showNote(text) {
+    hideAc();
+    ac.innerHTML = `<div class="hint note" role="option" aria-disabled="true">${esc(text)}</div>`;
+    ac.style.display = "block";
+    input.setAttribute("aria-expanded", "true");
+  }
+
+  // Drops the pending search, so its answer can't reopen the list.
+  function cancelSuggestions() {
+    clearTimeout(timer);
+    timer = null;
+    requestSequence += 1;
+    enterQuery = null;
+    if (controller) controller.abort();
+    controller = null;
+  }
+
   function renderAc() {
-    if (!acItems.length) {
-      hideAc();
-      return;
-    }
     ac.innerHTML = acItems
       .map((song, index) => {
         const cover = safeImg(song.cover);
@@ -321,33 +335,39 @@
   }
 
   function show(items) {
+    if (!items.length) {
+      showNote("No songs found. Check the spelling, or add the artist.");
+      return;
+    }
     acItems = items;
     acSel = -1;
     renderAc();
   }
 
   async function requestSuggestions(value, query, sequence) {
+    timer = null;
     controller = new AbortController();
     const activeController = controller;
+    const isWanted = () =>
+      sequence === requestSequence &&
+      normalize(input.value) === query &&
+      document.activeElement === input;
     try {
       const response = await fetch(
         `/api/anysong/search?limit=8&q=${encodeURIComponent(value)}`,
         { signal: activeController.signal }
       );
-      if (!response.ok) throw new Error(`search returned ${response.status}`);
+      if (!response.ok) throw new RequestError(response.status, "");
       const body = await response.json();
       const items = (body.tracks || []).filter(item => ID_RE.test(String(item.id)));
       remember(query, items);
-      if (
-        sequence === requestSequence &&
-        normalize(input.value) === query &&
-        document.activeElement === input
-      ) {
-        show(items);
-      }
+      if (!isWanted()) return;
+      const first = enterQuery === query && items.find(song => song.has_preview);
+      if (first) pick(first);
+      else show(items);
     } catch (error) {
-      if (error.name !== "AbortError" && sequence === requestSequence) {
-        hideAc();
+      if (error.name !== "AbortError" && isWanted()) {
+        showNote(errorText(error instanceof RequestError ? error : new RequestError(0, "")));
       }
     } finally {
       if (controller === activeController) controller = null;
@@ -357,9 +377,7 @@
   function onType() {
     const value = input.value.trim();
     const query = normalize(value);
-    clearTimeout(timer);
-    requestSequence += 1;
-    if (controller) controller.abort();
+    cancelSuggestions();
 
     if (query.length < 2) {
       hideAc();
@@ -372,7 +390,9 @@
     }
 
     const immediate = cachedPrefix(query);
+    // Without a match the old list belongs to another query: Enter must not open it.
     if (immediate.length) show(immediate);
+    else hideAc();
     const sequence = requestSequence;
     timer = setTimeout(
       () => requestSuggestions(value, query, sequence),
@@ -381,26 +401,50 @@
   }
 
   function onKey(event) {
+    // The Enter and arrow keys of an input method (Japanese, Korean, Chinese)
+    // belong to it; Safari reports them with key code 229 only.
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       if (!acItems.length) return;
       event.preventDefault();
       const count = acItems.length;
-      acSel =
-        event.key === "ArrowDown" ? (acSel + 1) % count : (acSel - 1 + count) % count;
+      if (event.key === "ArrowDown") acSel = (acSel + 1) % count;
+      else acSel = acSel > 0 ? acSel - 1 : count - 1;
       renderAc();
     } else if (event.key === "Enter") {
       const item = acSel >= 0 ? acItems[acSel] : acItems.find(song => song.has_preview);
       if (item) {
         event.preventDefault();
         pick(item);
+      } else if (!acItems.length) {
+        searchNow();
       }
     } else if (event.key === "Escape") {
+      cancelSuggestions();
       hideAc();
     }
   }
 
+  // Enter before the suggestions are there: open the first one when they come.
+  function searchNow() {
+    const value = input.value.trim();
+    const query = normalize(value);
+    if (query.length < 2) return;
+    if (cache.has(query)) {
+      const first = cache.get(query).find(song => song.has_preview);
+      if (first) pick(first);
+      else show(cache.get(query));
+      return;
+    }
+    enterQuery = query;
+    if (controller) return;
+    clearTimeout(timer);
+    requestSuggestions(value, query, requestSequence);
+  }
+
   function pick(song) {
     if (!song || !song.has_preview || !ID_RE.test(String(song.id))) return;
+    cancelSuggestions();
     hideAc();
     input.value = `${song.title} — ${song.artist}`;
     input.blur();
@@ -560,7 +604,9 @@
         });
         try {
           body = await response.json();
-        } catch {}
+        } catch (error) {
+          if (error.name === "AbortError") throw error;
+        }
       } catch (error) {
         throw new RequestError(error.name === "AbortError" ? 504 : 0, "");
       } finally {
@@ -654,7 +700,9 @@
             }));
         try {
           body = await response.json();
-        } catch {}
+        } catch (error) {
+          if (error.name === "AbortError") throw error;
+        }
       } catch (error) {
         throw new RequestError(error.name === "AbortError" ? 504 : 0, "", true);
       } finally {
@@ -704,21 +752,24 @@
 
   // A link that names only a title opens the first search hit with a preview.
   async function searchFirst(text) {
+    let response;
+    let body;
     try {
-      const response = await fetch(
+      response = await fetch(
         `/api/anysong/search?limit=8&q=${encodeURIComponent(text.slice(0, 200))}`
       );
-      const body = await response.json();
-      const song = (body.tracks || []).find(
-        item => item.has_preview && ID_RE.test(String(item.id))
-      );
-      if (!song) return null;
-      const id = Number(song.id);
-      cards.set(id, { id, title: song.title, artist: song.artist, cover: safeImg(song.cover) });
-      return id;
+      if (response.ok) body = await response.json();
     } catch {
-      return null;
+      throw new RequestError(0, "");
     }
+    if (!response.ok) throw new RequestError(response.status, "");
+    const song = (body.tracks || []).find(
+      item => item.has_preview && ID_RE.test(String(item.id))
+    );
+    if (!song) return null;
+    const id = Number(song.id);
+    cards.set(id, { id, title: song.title, artist: song.artist, cover: safeImg(song.cover) });
+    return id;
   }
 
   function errorText(error) {
@@ -770,7 +821,12 @@
     try {
       let id = target.id || null;
       if (!id && !target.artist) {
-        id = await searchFirst(target.title);
+        try {
+          id = await searchFirst(target.title);
+        } catch (error) {
+          if (isCurrent()) setState(esc(errorText(error)), "err");
+          return;
+        }
         if (!isCurrent()) return;
         if (!id) {
           setState(esc(`We couldn't find “${target.title}” on Deezer.`), "err");
@@ -1220,6 +1276,9 @@
   const audio = new Audio();
   audio.preload = "none";
   let playingId = null;
+  // Changes with every start and stop: a start that is still loading checks it,
+  // because the same song can be stopped and started again meanwhile.
+  let playSequence = 0;
   // While a part of the seed's preview plays: the second it stops at.
   let partEnd = null;
   // The open picker: {picked, limits, start, end, peaks}; the drag in progress.
@@ -1257,6 +1316,7 @@
   }
 
   function stopPreview() {
+    playSequence += 1;
     audio.pause();
     stopClipSound();
     playingId = null;
@@ -1270,10 +1330,11 @@
       return;
     }
     stopPreview();
+    const sequence = playSequence;
     playingId = id;
     button.textContent = "…";
     const preview = await fetchPreview(id);
-    if (playingId !== id) return;
+    if (sequence !== playSequence) return;
     try {
       if (!preview || !preview.preview) throw new Error("no preview");
       audio.src = preview.preview;
@@ -1281,7 +1342,7 @@
       await audio.play();
       syncPlaying();
     } catch {
-      if (playingId !== id) return;
+      if (sequence !== playSequence) return;
       playingId = null;
       syncPlaying();
       button.textContent = "✕";
@@ -2341,9 +2402,10 @@
     const { start, end } = partDraft;
     const button = document.querySelector("#part-play");
     stopPreview();
+    const sequence = playSequence;
     playingId = id;
     const preview = await fetchPreview(id);
-    if (playingId !== id) return;
+    if (sequence !== playSequence) return;
     try {
       if (!preview || !preview.preview) throw new Error("no preview");
       audio.src = preview.preview;
@@ -2352,7 +2414,7 @@
       await audio.play();
       syncPlaying();
     } catch {
-      if (playingId !== id) return;
+      if (sequence !== playSequence) return;
       stopPreview();
       if (button) button.textContent = "✕ No preview";
     }
