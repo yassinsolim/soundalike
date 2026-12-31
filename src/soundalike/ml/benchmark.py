@@ -43,6 +43,17 @@ def _whiten(vecs: np.ndarray, mean: np.ndarray, W: np.ndarray) -> np.ndarray:
     return x / (np.linalg.norm(x, axis=-1, keepdims=True) + 1e-9)
 
 
+def _nearest_others(lib_w: np.ndarray, rows: np.ndarray, k: int):
+    """Yield (row, its k nearest other rows, best first) for each query row."""
+    k = min(k, len(lib_w) - 1)
+    for start in range(0, len(rows), 64):
+        block = rows[start : start + 64]
+        for row, sims in zip(block, lib_w[block] @ lib_w.T):
+            sims[row] = -np.inf  # exclude self
+            top = np.argpartition(-sims, k)[:k]
+            yield row, top[np.argsort(-sims[top])]
+
+
 def same_artist_recall(
     neural_w: np.ndarray,
     artists: np.ndarray,
@@ -57,9 +68,8 @@ def same_artist_recall(
     """
     artists = np.asarray([str(a).casefold() for a in artists])
     # Eligible = artists appearing >= 2 times.
-    uniq, counts = np.unique(artists, return_counts=True)
-    multi = set(uniq[counts >= 2].tolist())
-    eligible = np.array([i for i, a in enumerate(artists) if a in multi])
+    _, codes, counts = np.unique(artists, return_inverse=True, return_counts=True)
+    eligible = np.where(counts[codes] >= 2)[0]
     if len(eligible) == 0:
         return {"recall_at_k": 0.0, "mrr": 0.0, "n": 0}
 
@@ -67,13 +77,8 @@ def same_artist_recall(
     q_idx = rng.choice(eligible, size=min(n_queries, len(eligible)), replace=False)
 
     hits, rr = 0, 0.0
-    lib = neural_w
-    for qi in q_idx:
-        sims = lib @ lib[qi]
-        sims[qi] = -np.inf  # exclude self
-        top = np.argpartition(-sims, k)[:k]
-        top = top[np.argsort(-sims[top])]
-        same = artists[top] == artists[qi]
+    for qi, top in _nearest_others(neural_w, q_idx, k):
+        same = codes[top] == codes[qi]
         if same.any():
             hits += 1
             rr += 1.0 / (int(np.argmax(same)) + 1)
@@ -108,25 +113,18 @@ def same_artist_map(
     + L2-normalized. Averaged over a random query sample.
     """
     art = np.asarray([str(a).casefold() for a in artists])
-    uniq, counts = np.unique(art, return_counts=True)
-    multi = set(uniq[counts >= 2].tolist())
-    eligible = np.array([i for i, a in enumerate(art) if a in multi])
+    _, codes, counts = np.unique(art, return_inverse=True, return_counts=True)
+    eligible = np.where(counts[codes] >= 2)[0]
     if len(eligible) == 0:
         return 0.0
     rng = np.random.default_rng(seed)
     q_idx = rng.choice(eligible, size=min(n_queries, len(eligible)), replace=False)
 
     aps = []
-    for qi in q_idx:
-        sims = neural_w @ neural_w[qi]
-        sims[qi] = -np.inf
-        rel_total = int((art == art[qi]).sum()) - 1  # exclude self
-        if rel_total <= 0:
-            continue
-        # Only need the top max_rank for a stable AP estimate on huge libraries.
-        top = np.argpartition(-sims, max_rank)[:max_rank]
-        top = top[np.argsort(-sims[top])]
-        rel = (art[top] == art[qi]).astype(np.float32)
+    # Only need the top max_rank for a stable AP estimate on huge libraries.
+    for qi, top in _nearest_others(neural_w, q_idx, max_rank):
+        rel_total = int(counts[codes[qi]]) - 1  # exclude self
+        rel = (codes[top] == codes[qi]).astype(np.float32)
         if rel.sum() == 0:
             aps.append(0.0)
             continue
@@ -262,10 +260,8 @@ def fixed_pair_precision(
     sub = lib_w[idx_active]
     pos = {int(g): i for i, g in enumerate(idx_active)}  # global -> local row
     hits = 0
-    for q, t in pairs:
-        sims = sub @ lib_w[q]
-        sims[pos[q]] = -np.inf  # exclude self
-        top = np.argpartition(-sims, k)[:k]
+    queries = np.array([pos[q] for q, _ in pairs], dtype=np.int64)
+    for (_, t), (_, top) in zip(pairs, _nearest_others(sub, queries, k)):
         if pos[t] in set(top.tolist()):
             hits += 1
     return hits / len(pairs) if pairs else 0.0

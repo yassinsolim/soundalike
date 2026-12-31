@@ -57,12 +57,12 @@ class _ActionParser(HTMLParser):
             self.current_link["text"].append(data)
 
 
-def test_homepage_promotes_spicetify_iphone_app_and_evaluator():
+def test_homepage_promotes_spicetify_phone_apps_and_evaluator():
     parser = _ActionParser()
     parser.feed(HTML)
 
     assert parser.navigation_label == "Soundalike actions"
-    assert len(parser.links) == 3
+    assert len(parser.links) == 4
     links = {
         " ".join(link["text"]).strip(): link["attrs"] for link in parser.links
     }
@@ -76,6 +76,10 @@ def test_homepage_promotes_spicetify_iphone_app_and_evaluator():
     assert iphone["href"] == "https://apps.apple.com/app/soundalike-find-similar-songs/id6810610407"
     assert iphone["target"] == "_blank"
     assert "noopener" in iphone["rel"].split()
+    android = next(attrs for text, attrs in links.items() if "Get the Android app" in text)
+    assert android["href"] == "https://github.com/yassinsolim/soundalike/releases/tag/android-v2.2.0"
+    assert android["target"] == "_blank"
+    assert "noopener" in android["rel"].split()
     assert "Spicetify extension" in next(
         text for text in links if "Use inside Spotify" in text
     )
@@ -86,7 +90,7 @@ def test_homepage_promotes_spicetify_iphone_app_and_evaluator():
     # The home page search already finds any song, so it no longer points at /anysong.
     assert not any("Try any song" in text for text in links)
     assert 'href="/anysong"' not in HTML
-    assert ".promos{display:grid;grid-template-columns:repeat(3," in HTML
+    assert ".promos{display:grid;grid-template-columns:repeat(2," in HTML
 
 
 def test_homepage_drops_the_library_size_line():

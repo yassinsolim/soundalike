@@ -20,7 +20,8 @@ import threading
 import unicodedata
 import urllib.request
 from difflib import SequenceMatcher
-from typing import Dict, List, Optional, Tuple
+from itertools import islice
+from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 
@@ -140,9 +141,14 @@ class _TitleQualityFilter:
             return False
         if seed == result or seed in result or result in seed:
             return True
+        if min(len(seed), len(result)) < 8:
+            return False
+        # ratio() is quadratic; its two upper bounds rule out almost every title.
+        matcher = SequenceMatcher(None, seed, result)
         return (
-            min(len(seed), len(result)) >= 8
-            and SequenceMatcher(None, seed, result).ratio() >= 0.90
+            matcher.real_quick_ratio() >= 0.90
+            and matcher.quick_ratio() >= 0.90
+            and matcher.ratio() >= 0.90
         )
 
 
@@ -242,6 +248,28 @@ class _ArtistCentroidIndex:
         return ((1.0 - gamma) * normalized + gamma * genre).astype(np.float32)
 
 
+class _LegacyRanking(NamedTuple):
+    neural_sim: np.ndarray
+    vibe_sim: np.ndarray
+    blended: np.ndarray
+    rows: List[int]
+
+
+def _best_first(scores: np.ndarray, head: int = 4096) -> Iterator[int]:
+    """Yield rows by descending score, exact ties in row order.
+
+    Callers stop after a few hundred rows, so only the head is sorted up front.
+    """
+    rest = np.arange(len(scores))
+    if head < len(scores):
+        cutoff = np.partition(scores, len(scores) - head)[len(scores) - head]
+        above = scores > cutoff
+        top = np.flatnonzero(above)
+        yield from top[np.argsort(-scores[top], kind="stable")].tolist()
+        rest = np.flatnonzero(~above)
+    yield from rest[np.argsort(-scores[rest], kind="stable")].tolist()
+
+
 class WebRecommender:
     """Loads a DeepVibeIndex .npz and ranks library songs, numpy-only.
 
@@ -254,13 +282,15 @@ class WebRecommender:
                  acc_cache_dir: Optional[str] = None):
         d = np.load(path, allow_pickle=False)
         self.track_ids = d["track_ids"]
-        self.titles = d["titles"].astype(str)
-        self.artists = d["artists"].astype(str)
+        # Python strings: NumPy's fixed-width unicode pads every row to the
+        # longest title in the library.
+        self.titles = d["titles"].astype(object)
+        self.artists = d["artists"].astype(object)
         self.feature_names = [str(x) for x in d["feature_names"]]
         neural = d["neural"].astype(np.float32)
         vibe = d["vibe"].astype(np.float32)
-        self._sonic = d["sonic"] if "sonic" in d.files else None
-        self._clap = d["clap"] if "clap" in d.files else None
+        self._sonic = self._unit_rows(d["sonic"]) if "sonic" in d.files else None
+        self._clap = self._unit_rows(d["clap"]) if "clap" in d.files else None
         self._wiki = (
             self._z(d["wiki"].astype(np.float32))
             if "wiki" in d.files else None
@@ -489,32 +519,12 @@ class WebRecommender:
     def _z(x: np.ndarray) -> np.ndarray:
         return (x - x.mean()) / (x.std() + 1e-9)
 
-    def _sonic_cosine(self, query: np.ndarray) -> np.ndarray:
-        query = np.asarray(query, dtype=np.float32)
-        if self._sonic is None or query.shape != (self._sonic.shape[1],):
-            raise ValueError("seed sonic dimension does not match index")
-        query /= max(float(np.linalg.norm(query)), 1e-9)
-        scores = np.empty(len(self), dtype=np.float32)
-        for start in range(0, len(scores), 16384):
-            stop = min(start + 16384, len(scores))
-            block = np.asarray(self._sonic[start:stop], dtype=np.float32)
-            block /= np.maximum(np.linalg.norm(block, axis=1, keepdims=True), 1e-9)
-            scores[start:stop] = block @ query
-        return scores
-
     @staticmethod
-    def _compact_cosine(matrix: np.ndarray, query: np.ndarray) -> np.ndarray:
-        query = np.asarray(query, dtype=np.float32)
-        if query.shape != (matrix.shape[1],):
-            raise ValueError("query dimension does not match compact index")
-        query /= max(float(np.linalg.norm(query)), 1e-9)
-        scores = np.empty(len(matrix), dtype=np.float32)
-        for start in range(0, len(scores), 16384):
-            stop = min(start + 16384, len(scores))
-            block = np.asarray(matrix[start:stop], dtype=np.float32)
-            block /= np.maximum(np.linalg.norm(block, axis=1, keepdims=True), 1e-9)
-            scores[start:stop] = block @ query
-        return scores
+    def _unit_rows(matrix: np.ndarray) -> np.ndarray:
+        """Float32 copy with unit-length rows, so a dot product is the cosine."""
+        unit = matrix.astype(np.float32)
+        unit /= np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-9)
+        return unit
 
     def recommend(self, row: int, n: int = 20, alpha: Optional[float] = None,
                   diversity: float = 0.15, max_per_artist: int = 1,
@@ -544,14 +554,13 @@ class WebRecommender:
             and self._wiki is not None
             and self._wiki_specific is not None
         ):
-            guarded = self._recommend_legacy(
-                row, 5, alpha, diversity, max_per_artist,
-                True, True, genre_gamma,
+            # Both guardrail pools cut the same candidate list: they differ only
+            # in the centroid rerank and in length.
+            ranking = self._rank_legacy(
+                row, 10, alpha, diversity, max_per_artist, True, True,
             )
-            baseline = self._recommend_legacy(
-                row, 10, alpha, diversity, max_per_artist,
-                True, False, genre_gamma,
-            )
+            guarded = self._legacy_response(row, 5, ranking, True, genre_gamma)
+            baseline = self._legacy_response(row, 10, ranking, False, genre_gamma)
             tail = self._recommend_dual_tail(row, max(n, 50))
             results: List[Dict] = []
             used_ids = set()
@@ -622,18 +631,16 @@ class WebRecommender:
             or self._wiki_specific is None
         ):
             raise ValueError("Dual-Sonic64 tail requires all release arrays")
-        efficientnet = self._compact_cosine(
-            self._sonic, np.asarray(self._sonic[row], dtype=np.float32)
-        )
-        clap = self._compact_cosine(
-            self._clap, np.asarray(self._clap[row], dtype=np.float32)
-        )
+        efficientnet = self._sonic @ self._sonic[row]
+        clap = self._clap @ self._clap[row]
         audio_score = (
             0.25 * self._z(efficientnet)
             + 0.75 * self._z(clap)
         )
         pool_size = min(len(audio_score), _DUAL_TAIL_AUDIO_POOL_SIZE)
-        audio_pool = np.argsort(audio_score)[::-1][:pool_size]
+        audio_pool = np.fromiter(
+            islice(_best_first(audio_score), pool_size), dtype=np.intp
+        )
         score = audio_score.copy()
         score[audio_pool] -= self._version_penalty[audio_pool]
         score[audio_pool] -= self._audio_compatibility_penalty(row, audio_pool)
@@ -645,7 +652,7 @@ class WebRecommender:
         seen_recordings, chosen = set(), []
         qfilter = self._qfilter
         qmask = self._qmask if qfilter is not None else None
-        for raw in audio_pool[np.argsort(score[audio_pool])[::-1]]:
+        for raw in audio_pool[np.argsort(-score[audio_pool], kind="stable")]:
             candidate = int(raw)
             if candidate == row:
                 continue
@@ -681,6 +688,16 @@ class WebRecommender:
         max_per_artist: int, quality_filter: bool, genre_rerank: bool,
         genre_gamma: float,
     ) -> Dict:
+        ranking = self._rank_legacy(
+            row, n, alpha, diversity, max_per_artist, quality_filter, genre_rerank,
+        )
+        return self._legacy_response(row, n, ranking, genre_rerank, genre_gamma)
+
+    def _rank_legacy(
+        self, row: int, n: int, alpha: Optional[float], diversity: float,
+        max_per_artist: int, quality_filter: bool, genre_rerank: bool,
+    ) -> _LegacyRanking:
+        """Score the library and pick candidates, before the centroid rerank."""
         a = self.alpha if alpha is None else float(alpha)
         qn = self._neural[row]
         neural_sim = self._neural @ qn
@@ -689,15 +706,12 @@ class WebRecommender:
         blended = a * self._z(neural_sim) + (1 - a) * self._z(vibe_sim)
         blended = blended - self._version_penalty
 
-        seed_artist_raw = str(self.artists[row])
         seed_id = int(self.track_ids[row])
         seed_title = str(self.titles[row])
 
         # Re-normalise to [0,1] so downstream comparisons stay meaningful.
         bl_min, bl_max = blended.min(), blended.max()
         blended = (blended - bl_min) / (bl_max - bl_min + 1e-9)
-
-        order = np.argsort(blended)[::-1]
 
         if quality_filter and hasattr(self, '_qmask') and self._qmask is not None:
             qmask = self._qmask
@@ -711,8 +725,7 @@ class WebRecommender:
         pool_cap = max(n * 25, 500) if (
             diversity > 0 or max_per_artist or guarded
         ) else (max(n + 50, 100) if self._model_quality_enabled else n)
-        for idx in order:
-            i = int(idx)
+        for i in _best_first(blended):
             if int(self.track_ids[i]) == seed_id:
                 continue
             akey = str(self.artists[i]).casefold()
@@ -747,13 +760,20 @@ class WebRecommender:
             self._mmr(cand, blended, select_n, diversity)
             if diversity > 0 else cand[:select_n]
         )
+        return _LegacyRanking(neural_sim, vibe_sim, blended, chosen)
 
+    def _legacy_response(
+        self, row: int, n: int, ranking: _LegacyRanking, genre_rerank: bool,
+        genre_gamma: float,
+    ) -> Dict:
+        neural_sim, vibe_sim, blended, chosen = ranking
         # Guarded centroid rerank: only reorder the first 20 already-retrieved
         # candidates.  Ranks 21–50 remain frozen, preventing held-out Recall@50
         # regressions while correcting obvious scene errors in the visible top 5.
         if genre_rerank and self._centroid_idx is not None and chosen:
             centroid_score = self._centroid_idx.blend_with_genre(
-                blended, seed_artist_raw, seed_neural_w=qn, gamma=genre_gamma)
+                blended, str(self.artists[row]), seed_neural_w=self._neural[row],
+                gamma=genre_gamma)
             boundary = min(20, len(chosen))
             chosen = sorted(
                 chosen[:boundary],
@@ -784,7 +804,7 @@ class WebRecommender:
         if sonic is None:
             raise ValueError("Sonic tail requires a sonic index")
         a = self.alpha if alpha is None else float(alpha)
-        sonic_sim = self._sonic_cosine(np.asarray(sonic[row], dtype=np.float32))
+        sonic_sim = sonic @ sonic[row]
         qv = self._vscaled[row]
         vibe_sim = 1.0 / (1.0 + np.linalg.norm(self._vscaled - qv, axis=1))
         blended = a * self._z(sonic_sim) + (1 - a) * self._z(vibe_sim)
@@ -793,8 +813,7 @@ class WebRecommender:
         candidates, seen_recordings, seen_artists = [], set(), set()
         qfilter = self._qfilter
         qmask = self._qmask if quality_filter and qfilter is not None else None
-        for raw in np.argsort(blended)[::-1]:
-            candidate = int(raw)
+        for candidate in _best_first(blended):
             if candidate == row:
                 continue
             title = str(self.titles[candidate])
@@ -817,10 +836,9 @@ class WebRecommender:
             if len(candidates) >= 1250:
                 break
 
-        vectors = np.asarray(sonic[candidates], dtype=np.float32)
+        vectors = sonic[candidates]
         chosen = []
         if len(vectors):
-            vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
             relevance = blended[candidates]
             relevance = (
                 (relevance - relevance.min())

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
+from soundalike.ml import spec_cache
 from soundalike.ml.spec_cache import SpecCache
 
 
@@ -91,3 +93,48 @@ def test_deduped_preserves_spec_shape():
     assert len(d) == 2
     assert d.specs[0].shape == (128, 256)
     assert d.vibe[0].shape == (29,)
+
+
+def test_deduped_keeps_different_non_latin_songs():
+    c = SpecCache()
+    c.add(1, "夜に駆ける", "YOASOBI", _spec(), _vibe())
+    c.add(2, "群青", "YOASOBI", _spec(), _vibe())
+    c.add(3, "群青 (Live)", "YOASOBI", _spec(), _vibe())
+    c.add(4, "Кукушка", "Кино", _spec(), _vibe())
+    c.add(5, "Группа крови", "Кино", _spec(), _vibe())
+    assert list(c.deduped().track_ids) == [1, 2, 4, 5]
+
+
+def test_interrupted_save_keeps_the_previous_cache(tmp_path, monkeypatch):
+    path = tmp_path / "cache.npz"
+    c = SpecCache()
+    c.add(1, "Song", "Artist", _spec(), _vibe())
+    c.save(path)
+
+    def interrupted(target, **_arrays):
+        handle = target if hasattr(target, "write") else open(target, "wb")
+        handle.write(b"partial")
+        handle.flush()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(spec_cache.np, "savez", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        c.save(path)
+    assert len(SpecCache.load(path)) == 1
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_harvest_survives_a_failed_related_artist_lookup(tmp_path, monkeypatch):
+    def rate_limited(*_args):
+        raise RuntimeError("Deezer rate limit: retries exhausted.")
+
+    asked = []
+    monkeypatch.setattr(spec_cache, "_artist_id", lambda _session, _name: 7)
+    monkeypatch.setattr(spec_cache.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(spec_cache.DeezerClient, "related_artists", rate_limited)
+    monkeypatch.setattr(
+        spec_cache.DeezerClient, "artist_top_tracks",
+        lambda _self, artist_id, _limit: asked.append(artist_id) or [],
+    )
+    spec_cache.harvest_to_cache(tmp_path / "c.npz", ["Someone"], progress=lambda _m: None)
+    assert asked == [7]

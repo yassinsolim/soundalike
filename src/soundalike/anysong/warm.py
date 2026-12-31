@@ -11,6 +11,7 @@ limit for one client) and the run stops when the service stays unwell.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
@@ -30,8 +31,9 @@ def popular_ids(popularity: Path | str, top: int) -> list[int]:
     """The ``top`` ids with the highest rank (``--popularity``: npz with ``ids`` and ``rank``), most popular first;
     equal ranks keep the file's order."""
     data = np.load(popularity)
+    ids = data["ids"]  # once: every access reads the whole array from the file again
     order = np.argsort(-data["rank"].astype(np.float64), kind="stable")[:top]
-    return [int(data["ids"][i]) for i in order]
+    return [int(ids[i]) for i in order]
 
 
 def fetch(base: str, track_id: int, timeout: float = 90.0) -> tuple[int, dict | None, float | None]:
@@ -44,7 +46,7 @@ def fetch(base: str, track_id: int, timeout: float = 90.0) -> tuple[int, dict | 
     except urllib.error.HTTPError as exc:
         retry = exc.headers.get("Retry-After", "")
         return exc.code, None, float(retry) if retry.replace(".", "", 1).isdigit() else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):  # the last: an answer cut off halfway
         return 0, None, None
 
 

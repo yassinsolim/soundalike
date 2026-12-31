@@ -97,3 +97,14 @@ def test_asset_url_construction():
     manifest = {"repo": "owner/repo", "release_tag": "index-v1"}
     url = index_store._asset_url(manifest, "deepvibe_index.npz")
     assert url == "https://github.com/owner/repo/releases/download/index-v1/deepvibe_index.npz"
+
+
+def test_failed_forced_refresh_keeps_the_good_cached_copy(tmp_path, monkeypatch):
+    cached = tmp_path / "thing.bin"
+    cached.write_bytes(b"current")
+    spec = {"asset": "thing.bin", "sha256": _sha(cached)}
+    manifest = {"repo": "x/y", "release_tag": "t"}
+    monkeypatch.setattr(index_store, "_download", lambda *a, **k: False)
+    monkeypatch.setattr(index_store, "_bundled", lambda name: None)
+    got = index_store._resolve_one(spec, manifest, tmp_path, force=True, progress=lambda m: None)
+    assert got == cached

@@ -109,16 +109,22 @@ def features_from_signal(y: np.ndarray, sr: int) -> AcousticFeatures:
     if y.size == 0:
         raise ValueError("Empty audio signal.")
 
-    tempo = librosa.beat.beat_track(y=y, sr=sr)[0]
+    # One STFT feeds every spectral feature below; librosa would otherwise redo
+    # it inside each call. The values are identical.
+    amplitude = np.abs(librosa.stft(y, n_fft=2048))
+    log_mel = librosa.power_to_db(librosa.feature.melspectrogram(S=amplitude ** 2, sr=sr))
+
+    beat_env = librosa.onset.onset_strength(S=log_mel, sr=sr, aggregate=np.median)
+    tempo = librosa.beat.beat_track(onset_envelope=beat_env, sr=sr)[0]
     tempo = float(np.atleast_1d(tempo)[0])
 
     rms = float(np.mean(librosa.feature.rms(y=y)))
-    centroid = float(np.mean(librosa.feature.spectral_centroid(y=y, sr=sr)))
-    rolloff = float(np.mean(librosa.feature.spectral_rolloff(y=y, sr=sr)))
-    bandwidth = float(np.mean(librosa.feature.spectral_bandwidth(y=y, sr=sr)))
+    centroid = float(np.mean(librosa.feature.spectral_centroid(S=amplitude, sr=sr)))
+    rolloff = float(np.mean(librosa.feature.spectral_rolloff(S=amplitude, sr=sr)))
+    bandwidth = float(np.mean(librosa.feature.spectral_bandwidth(S=amplitude, sr=sr)))
     zcr = float(np.mean(librosa.feature.zero_crossing_rate(y)))
-    contrast = float(np.mean(librosa.feature.spectral_contrast(y=y, sr=sr)))
-    mfcc = np.mean(librosa.feature.mfcc(y=y, sr=sr, n_mfcc=N_MFCC), axis=1)
+    contrast = float(np.mean(librosa.feature.spectral_contrast(S=amplitude, sr=sr)))
+    mfcc = np.mean(librosa.feature.mfcc(S=log_mel, sr=sr, n_mfcc=N_MFCC), axis=1)
 
     return AcousticFeatures(
         tempo=tempo,
