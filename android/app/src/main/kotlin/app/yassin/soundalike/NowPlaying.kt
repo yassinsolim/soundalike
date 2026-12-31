@@ -185,8 +185,10 @@ object NowPlaying {
                 appendLine("  ${key.removePrefix("android.media.metadata.")} = ${metadata?.describe(key)}")
             }
             session.extras?.let { extras ->
+                // An extra of the player's own class can't be read here and throws.
                 @Suppress("DEPRECATION")
-                appendLine("  session extras: " + extras.keySet().sorted().joinToString { "$it=${extras.get(it)}" })
+                val shown = runCatching { extras.keySet().sorted().joinToString { "$it=${extras.get(it)}" } }.getOrElse { "unreadable ($it)" }
+                appendLine("  session extras: $shown")
             }
         }
         val broadcast = spotifyBroadcast(context)

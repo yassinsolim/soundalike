@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.yassin.soundalike.core.FollowedSong
 import app.yassin.soundalike.core.Match
 import app.yassin.soundalike.core.MusicSource
 import app.yassin.soundalike.core.Part
@@ -36,7 +37,8 @@ sealed interface Request {
             val data = intent.data
             return when {
                 intent.action == Intent.ACTION_SEND -> Shared(
-                    intent.getStringExtra(Intent.EXTRA_TEXT) ?: intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty(),
+                    // Shared text may be styled text, for which getStringExtra answers null.
+                    (intent.getCharSequenceExtra(Intent.EXTRA_TEXT) ?: intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT))?.toString().orEmpty(),
                     MusicSource.fromPackage(referrer?.takeIf { it.scheme == "android-app" }?.host),
                 )
                 intent.action == Intent.ACTION_VIEW && data != null -> {
@@ -84,12 +86,14 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
         missingApp = null
     }
 
-    /** The playing song this list was made for; null when it was made for some other song. */
-    private var followed: String? = null
+    /** The playing song this list belongs to, when it was made for the playing song. */
+    private val followed = FollowedSong()
 
     /** Set once the player has moved on to another song than the one listed: the screen offers to follow it. */
     val changedSong: PlayingSong?
-        get() = NowPlaying.current?.takeIf { followed != null && it.key != followed && state is ResultsState.Loaded }
+        get() = NowPlaying.current?.takeIf { state is ResultsState.Loaded && followed.movedOnTo(it.toFollowed()) }
+
+    private fun PlayingSong.toFollowed() = FollowedSong.Playing(key, title, artist)
 
     val player = PreviewPlayer(app, viewModelScope)
 
@@ -98,7 +102,7 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
 
     fun load(request: Request) {
         this.request = request
-        followed = null
+        followed.ask()
         ask = null
         job?.cancel()
         player.stop()
@@ -131,6 +135,7 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
                     state = ResultsState.Failed("Nothing is playing. Start a song in your music app, then try again.", ResultsState.Reason.NOTHING_PLAYING)
                     return
                 }
+                followed.ask(song.toFollowed())
                 val seed = song.toSeed()
                 Log.i("Soundalike", "playing: ${song.title} / ${song.artist} from ${song.packageName}")
                 target = targetFor(seed.source)
@@ -180,7 +185,6 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun run(seed: Seed?, part: Part?, song: Part? = null, ask: suspend (Part?) -> SoundalikeResults) {
-        val sameSong = this.ask === ask
         this.ask = ask
         asked = part
         askedSong = song
@@ -190,11 +194,7 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val results = if (song != null && seed?.deezerId != null) app.client().songPart(seed, seed.deezerId!!, song) else ask(part)
                 app.history.add(results.seed)
-                if (!sameSong) {
-                    followed = NowPlaying.read(app)?.takeIf {
-                        request == Request.Playing || TextMatch.normalize(it.title) == TextMatch.normalize(results.seed.title)
-                    }?.key
-                }
+                followed.answer(NowPlaying.read(app)?.toFollowed(), results.seed.title)
                 state = ResultsState.Loaded(results)
                 val what = results.songPart?.let { "song part ${it.wire}" } ?: results.part?.let { "part ${it.wire}" }
                     ?: if (part != null) "whole preview (part ${part.wire} not taken)" else "whole preview"
@@ -248,7 +248,8 @@ class ResultsViewModel(application: Application) : AndroidViewModel(application)
                 Opener.Outcome.IN_APP -> {
                     if (playsAtOnce) {
                         startedId = match.spotifyId
-                        followed = "spotify:track:${match.spotifyId}" // the user chose this song: no "song changed" prompt for it
+                        // The user chose this song: no "song changed" prompt for it.
+                        followed.choose(FollowedSong.Playing("spotify:track:${match.spotifyId}", match.title, match.artist))
                         onPlaying()
                     }
                     return@launch

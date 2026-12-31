@@ -31,6 +31,7 @@ def knn_genre_probe(
     idx = rng.permutation(len(labels))
     n_val = int(len(labels) * val_frac)
     val, train = idx[:n_val], idx[n_val:]
+    k = min(k, len(train))  # a small split has fewer neighbours than asked for
 
     clf = KNeighborsClassifier(n_neighbors=k, metric="cosine")
     clf.fit(embeddings[train], labels[train])
@@ -79,6 +80,9 @@ def silhouette(embeddings: np.ndarray, labels: np.ndarray) -> float:
 
 def full_report(npz_path: Path, k: int = 10) -> Dict[str, float]:
     embeddings, labels = load_embeddings(npz_path)
+    # Tracks without a genre (fma.py --include-unlabeled) are embedded too, but have nothing to be scored against.
+    labelled = labels != "unlabeled"
+    embeddings, labels = embeddings[labelled], labels[labelled]
     report = {
         "n_tracks": int(len(labels)),
         "n_genres": int(len(set(labels.tolist()))),

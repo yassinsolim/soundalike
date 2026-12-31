@@ -82,7 +82,8 @@ class PreviewPlayer(private val app: SoundalikeApp, private val scope: Coroutine
         val next = MediaPlayer()
         player = next
         fun start() {
-            audio.requestAudioFocus(focus)
+            // Refused during a phone call, for one: the preview must not play over it.
+            if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return stop()
             next.start()
             result.complete(true)
         }

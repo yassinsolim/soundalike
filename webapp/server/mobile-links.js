@@ -96,7 +96,8 @@ export function parseSharedLink(text) {
   for (const token of input.match(URL_TOKEN) || []) {
     let url;
     try {
-      url = new URL(token);
+      // Shared text may put a full stop or bracket right after the link.
+      url = new URL(token.replace(/[^A-Za-z0-9/]+$/, ""));
     } catch {
       continue;
     }

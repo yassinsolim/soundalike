@@ -1,8 +1,17 @@
 import io
 import json
+import os
 import shutil
+import socket
+import sqlite3
+import struct
 import sys
+import threading
+import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -151,7 +160,8 @@ def test_a_part_goes_to_the_engine_with_the_track_as_seed_and_comes_back_with_it
 @pytest.mark.parametrize("query", [
     "start=60&end=80", "id=abc&start=60&end=80", "id=0&start=60&end=80", "id=5&end=80", "id=5&start=60",
     "id=5&start=nan&end=80", "id=5&start=-1&end=20", "id=5&start=60&end=80&k=0", "id=5&start=60&end=80&k=51",
-    "id=5&start=60&end=80&lang=fr", "id=5&start=60&end=80&scene=2"])
+    "id=5&start=60&end=80&lang=fr", "id=5&start=60&end=80&scene=2",
+    "id=5&start=60&end=80" + "&x=1" * 10])
 def test_bad_requests_are_refused_before_anything_is_fetched(tmp_path, query):
     svc, made = service(tmp_path)
     with pytest.raises(PartError) as err:
@@ -186,6 +196,42 @@ def test_one_listener_is_limited_and_a_full_service_says_busy(tmp_path, monkeypa
     with pytest.raises(PartError) as err:
         svc.part("id=5&start=60&end=80", "third")
     assert err.value.status == 503
+
+
+def test_a_listener_cannot_get_a_new_budget_from_each_address_of_an_ipv6_network():
+    limiter = server.Limiter(6, 2, clock=lambda: 0.0)
+    assert [limiter.allow(f"2001:db8:1:2::{i}") for i in range(3)] == [True, True, False]
+    assert limiter.allow("2001:db8:1:3::1")  # the next network
+    assert [limiter.allow(a) for a in ("192.0.2.1", "::ffff:192.0.2.1", "192.0.2.1")] == [True, True, False]
+    assert [limiter.allow("not an address") for _ in range(3)] == [True, True, False]
+
+
+def test_a_listener_who_leaves_before_the_answer_is_not_an_error(tmp_path):
+    asked, left, errors = threading.Event(), threading.Event(), []
+    svc, _ = service(tmp_path)
+
+    def part(*args):
+        asked.set()
+        assert left.wait(10)
+        return 200, {"ok": True}
+
+    class Quiet(server.Server):
+        daemon_threads = False  # server_close waits for the answer
+
+        def handle_error(self, request, client_address):
+            errors.append(sys.exc_info()[1])
+
+    svc.part = part
+    with Quiet(("127.0.0.1", 0), svc) as httpd:
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        with socket.create_connection(httpd.server_address) as conn:
+            conn.sendall(b"GET /api/anysong/part?id=5 HTTP/1.0\r\n\r\n")
+            assert asked.wait(10)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("HH" if os.name == "nt" else "ii", 1, 0))  # close with a reset
+        left.set()
+        httpd.shutdown()
+    assert not errors
 
 
 @pytest.mark.parametrize("raised,status", [
@@ -273,6 +319,69 @@ def test_a_part_is_exactly_its_length_in_samples(tmp_path, length):
     sf.write(source, np.random.default_rng(2).normal(0, 0.05, size=(44100 * 60, 2)).astype("float32"), 44100)
     partfetch.encode_part(source, 5, 5 + length, out)
     assert sf.info(out).frames == round(length * 24000)
+
+
+def test_two_listeners_of_one_new_recording_share_its_download_and_one_place_in_the_hourly_budget(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "probe", lambda path: {})
+    started, finish, downloads = threading.Event(), threading.Event(), []
+
+    def download(tmp):
+        downloads.append(tmp)
+        started.set()
+        assert finish.wait(10)
+        (tmp / "a").write_bytes(b"audio")
+        return tmp / "a"
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(partfetch.cached_download, tmp_path, "youtube:a", download)
+        assert started.wait(10)
+        second = pool.submit(partfetch.cached_download, tmp_path, "youtube:a", download)
+        with pytest.raises(FutureTimeout):
+            second.result(0.3)
+        finish.set()
+        assert first.result(10) == second.result(10) and first.result().read_bytes() == b"audio"
+    assert len(downloads) == 1
+    with closing(sqlite3.connect(tmp_path / "budget.sqlite")) as db:
+        assert db.execute("SELECT COUNT(*) FROM fetches").fetchone() == (1,)
+
+
+def test_a_failed_download_can_be_tried_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "probe", lambda path: {})
+
+    def works(tmp):
+        (tmp / "a").write_bytes(b"audio")
+        return tmp / "a"
+
+    with pytest.raises(OSError):
+        partfetch.cached_download(tmp_path, "youtube:a", lambda tmp: (tmp / "missing").stat())
+    assert partfetch.cached_download(tmp_path, "youtube:a", works).read_bytes() == b"audio"
+
+
+def test_a_recording_is_never_in_the_cache_with_the_downloads_own_old_date(tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "probe", lambda path: {})
+    ages, replace = [], Path.replace
+
+    def seen(self, target):
+        ages.append(time.time() - self.stat().st_mtime)
+        return replace(self, target)
+
+    def download(tmp):
+        (tmp / "a").write_bytes(b"audio")
+        os.utime(tmp / "a", (1e9, 1e9))  # yt-dlp dates a file by its upload
+        return tmp / "a"
+
+    monkeypatch.setattr(Path, "replace", seen)
+    partfetch.cached_download(tmp_path, "youtube:a", download)
+    assert len(ages) == 1 and ages[0] < 60  # else another request's clean-up can delete it at once
+
+
+def test_an_expired_recording_another_request_just_deleted_is_no_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "probe", lambda path: {})
+    kept = partfetch.cached_download(tmp_path, "youtube:a", lambda tmp: (tmp / "a").write_bytes(b"x") and tmp / "a")
+    glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: [*glob(self, pattern), tmp_path / "gone.audio"])
+    assert partfetch.cached_download(tmp_path, "youtube:a", lambda tmp: 1 / 0) == kept
 
 
 def _youtube(monkeypatch, tmp_path, hits, peaks):

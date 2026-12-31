@@ -362,7 +362,9 @@ def test_keep_learning_keeps_running_after_the_target_for_new_lookups(tmp_path):
         assert [c[1] for c in calls if c[0] == "top"] == [1]  # target reached after one artist; bulk crawl stops
         with queue.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"id": 701, "artist_id": 7, "day": "2026-11-07"}) + "\n")
-        while time.time() < deadline and ("preview", 702, True) not in calls:
+        while time.time() < deadline and not (
+            ("preview", 702, True) in calls and any(c[:2] == ("top", 8) for c in calls)
+        ):
             time.sleep(0.02)
         assert ("track", 701) in calls and ("preview", 702, True) in calls
     finally:
