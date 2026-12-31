@@ -62,6 +62,12 @@
       ]
     },
     {
+      "source": "/",
+      "headers": [
+        { "key": "Content-Security-Policy-Report-Only", "value": "default-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data: https://dzcdn.net https://*.dzcdn.net; media-src https://dzcdn.net https://*.dzcdn.net; connect-src 'self' https://api.spotify.com https://accounts.spotify.com https://dzcdn.net https://*.dzcdn.net" }
+      ]
+    },
+    {
       "source": "/anysong",
       "headers": [
         { "key": "Content-Security-Policy", "value": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https://dzcdn.net https://*.dzcdn.net; media-src https://dzcdn.net https://*.dzcdn.net; connect-src 'self'" },

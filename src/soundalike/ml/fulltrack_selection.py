@@ -17,7 +17,7 @@ Rules
   schema/type/range/checksum validation.
 """
 from __future__ import annotations
-import argparse, hashlib, json, math, os, secrets, stat, sys
+import argparse, hashlib, json, math, os, re, secrets, stat, sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -70,12 +70,15 @@ def _canonical_sha256(obj: object) -> str:
     return _sha256_bytes(_canonical_json_bytes(obj))
 
 
+_SHA256_HEX = re.compile("[0-9a-f]{64}").fullmatch
+
+
 def _validate_sha256_str(value: object, label: str) -> str:
+    if isinstance(value, str) and _SHA256_HEX(value):
+        return value
     if not isinstance(value, str) or len(value) != 64:
         raise FullTrackSelectionError(f"{label} must be a 64-character SHA-256 hex string")
-    if any(ch not in "0123456789abcdef" for ch in value):
-        raise FullTrackSelectionError(f"{label} must be lowercase SHA-256 hex")
-    return value
+    raise FullTrackSelectionError(f"{label} must be lowercase SHA-256 hex")
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -2229,9 +2232,10 @@ def _evaluate_human_gates(
         sr = [float(r["scene_regression_max_abs"]) for r in ratings]
         ct = [float(r["coherent_top5_frac"]) for r in ratings]
         utr = [bool(r["unrelated_in_top3"]) for r in ratings]
-        mean_pg = sum(pg) / len(pg)
+        # fsum: before Python 3.12 sum() drifts, and ratings exactly at a gate's limit fail it.
+        mean_pg = math.fsum(pg) / len(pg)
         max_sr = max(sr)
-        mean_ct = sum(ct) / len(ct)
+        mean_ct = math.fsum(ct) / len(ct)
         any_utr = any(utr)
     else:
         mean_pg, max_sr, mean_ct, any_utr = 0.0, float("inf"), 0.0, True

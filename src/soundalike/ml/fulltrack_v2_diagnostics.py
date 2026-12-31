@@ -96,21 +96,13 @@ def _validated_tags(value: object, *, where: str) -> Tuple[str, ...]:
     return tags
 
 
-def _tag_jaccard_relevance(
-    query_tags: Sequence[str],
-    candidate_tags: Sequence[str],
-    *,
-    min_shared_tags: int,
-    min_tag_jaccard: float,
-) -> float:
-    query = set(query_tags)
-    candidate = set(candidate_tags)
-    shared = len(query.intersection(candidate))
-    union = len(query.union(candidate))
-    if shared < min_shared_tags or not union:
-        return 0.0
-    jaccard = shared / union
-    return float(jaccard if jaccard >= min_tag_jaccard else 0.0)
+def _tag_presence(tag_lists: Sequence[Sequence[str]]) -> np.ndarray:
+    """Return a tag-by-track 0/1 matrix for tag lists without repeats."""
+    rows = {tag: row for row, tag in enumerate(sorted(set().union(*tag_lists)))}
+    presence = np.zeros((len(rows), len(tag_lists)), dtype=np.uint8)
+    for column, tags in enumerate(tag_lists):
+        presence[[rows[tag] for tag in tags], column] = 1
+    return presence
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -163,6 +155,8 @@ def candidate_ceiling_report(
     positions = np.asarray([store_rows[track_id] for track_id in selected_ids], dtype=np.int64)
     embeddings = normalize_rows(np.asarray(reader.global_embeddings[positions], dtype=np.float32))
     artist_ids = np.asarray([int(track.artist_id) for track in selected], dtype=np.int64)
+    tag_presence = _tag_presence([tags_by_id[track_id] for track_id in selected_ids])
+    tag_counts = tag_presence.sum(axis=0, dtype=np.int64)
 
     pool_values: Dict[int, Dict[str, list]] = {
         size: {
@@ -189,34 +183,23 @@ def candidate_ceiling_report(
             raise FullTrackDiagnosticError(
                 f"track {query.track_id} has no different-artist candidates"
             )
-        relevance = {
-            int(selected[candidate_position].track_id): grade
-            for candidate_position in eligible.tolist()
-            if (
-                grade := _tag_jaccard_relevance(
-                    tags_by_id[int(query.track_id)],
-                    tags_by_id[int(selected[candidate_position].track_id)],
-                    min_shared_tags=config.min_shared_tags,
-                    min_tag_jaccard=config.min_tag_jaccard,
-                )
-            )
-        }
-        if not relevance:
+        shared = tag_presence[tag_presence[:, query_position] != 0].sum(
+            axis=0, dtype=np.int64
+        )
+        union = tag_counts + tag_counts[query_position] - shared
+        relevant = (shared >= config.min_shared_tags) & (
+            shared / union >= config.min_tag_jaccard
+        )
+        relevant_count = int(np.count_nonzero(relevant[eligible]))
+        if not relevant_count:
             skipped_no_relevant += 1
             continue
 
         scores = embeddings[eligible] @ embeddings[query_position]
         order = eligible[np.lexsort((eligible, -scores))]
-        ranked_ids = [int(selected[position].track_id) for position in order.tolist()]
-        first_rank = next(
-            rank
-            for rank, track_id in enumerate(ranked_ids, 1)
-            if track_id in relevance
-        )
-        relevant_count = len(relevance)
-        actual_hits = sum(
-            track_id in relevance for track_id in ranked_ids[: config.recall_cutoff]
-        )
+        ranked_relevant = relevant[order]
+        first_rank = int(np.argmax(ranked_relevant)) + 1
+        actual_hits = int(np.count_nonzero(ranked_relevant[: config.recall_cutoff]))
         actual_recall = actual_hits / relevant_count
         relevant_counts.append(float(relevant_count))
         first_relevant_ranks.append(float(first_rank))
@@ -224,10 +207,8 @@ def candidate_ceiling_report(
 
         pools = {}
         for requested_size in config.pool_sizes:
-            effective_size = min(requested_size, len(ranked_ids))
-            relevant_in_pool = sum(
-                track_id in relevance for track_id in ranked_ids[:effective_size]
-            )
+            effective_size = min(requested_size, len(order))
+            relevant_in_pool = int(np.count_nonzero(ranked_relevant[:effective_size]))
             coverage = relevant_in_pool / relevant_count
             oracle_recall = min(relevant_in_pool, config.recall_cutoff) / relevant_count
             values = pool_values[requested_size]

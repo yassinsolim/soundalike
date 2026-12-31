@@ -214,7 +214,10 @@ class LanguageTable:
         return [self.vocab[c] if c >= 0 else UNKNOWN for c in self.codes_for(track_ids).tolist()]
 
     def language(self, track_id: int) -> str:
-        return self.languages([track_id])[0]
+        # One id at a time without ``codes_for``'s arrays of one: the lists' language gate asks about every row.
+        i = int(self.ids.searchsorted(track_id))
+        code = int(self.codes[i]) if i < len(self.ids) and self.ids[i] == track_id else -1
+        return self.vocab[code] if code >= 0 else UNKNOWN
 
     def labelled(self, track_id: int) -> bool:
         return bool(len(self.ids)) and bool(self.ids[min(np.searchsorted(self.ids, track_id),

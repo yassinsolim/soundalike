@@ -3,7 +3,8 @@ const TRACK_LINK = new RegExp(
   `(?:open\\.spotify\\.com/(?:[A-Za-z0-9-]+/)?track/|spotify:track:)${TRACK_ID}`
 );
 const SHORT_LINK = /https?:\/\/(?:spotify\.link|link\.tospotify\.com)\/[A-Za-z0-9]+/i;
-const BY_LINE = /^\s*(.+?)\s+by\s+(.+?)\s*$/i;
+// Splits at the last "by": titles hold the word far more often than artists do ("Stand by Me by Ben E. King").
+const BY_LINE = /^\s*(.+)\s+by\s+(.+?)\s*$/i;
 
 /** Pulls a Spotify track id out of a shared link or an arbitrary block of text. */
 export function parseTrackId(text: string): string | null {

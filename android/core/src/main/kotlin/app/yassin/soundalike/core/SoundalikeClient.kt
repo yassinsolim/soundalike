@@ -130,9 +130,11 @@ class SoundalikeClient(
 
     /** The song's length in seconds from the part service; null when it cannot cut parts of this song. */
     suspend fun songLength(deezerId: Long): Int? {
-        val response = runCatching {
+        val response = try {
             http.get(urlWithQuery("$base/api/anysong/part", mapOf("id" to deezerId.toString(), "info" to "1")), 15_000, headers)
-        }.getOrNull() ?: return null
+        } catch (error: SoundalikeError) {
+            return null
+        }
         if (response.status != 200) return null
         val root = parseJsonObject(response.body)?.takeIf { it["ok"]?.toString() == "true" } ?: return null
         return root.long("duration")?.toInt()?.takeIf { it >= 20 }
@@ -163,7 +165,7 @@ class SoundalikeClient(
                     appleMusicUrl = row.string("apple_music_url"),
                     artworkUrl = row.string("artwork"), previewUrl = row.string("preview_url"),
                 )
-            }
+            }.distinctBy { it.id } // the list on screen is keyed by it; a second row with the same one would crash it
             if (matches.isEmpty()) throw SoundalikeError.NotInCatalog()
             return SoundalikeResults(
                 seed, matches, route = "mobile",
@@ -180,7 +182,7 @@ class SoundalikeClient(
                     artist = row.string("artist") ?: return@mapNotNull null,
                     match = row.long("match")?.toInt(), deezerId = row.long("id"),
                 )
-            }
+            }.distinctBy { it.id }
             if (matches.isEmpty()) throw SoundalikeError.NotInCatalog()
             val query = root.obj("query")
             // Keep the user's own spelling unless we had none.

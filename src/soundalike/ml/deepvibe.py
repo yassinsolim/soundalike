@@ -16,14 +16,16 @@ vibe, 0.5 = balanced.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 import re
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set
 
 import numpy as np
 
 from ..config import cache_dir
 from ..audio.vibe import DEFAULT_WEIGHTS, FEATURE_NAMES, VibeFeatures, weight_vector
+from ..audio.vibe_index import artist_pattern
 
 
 @dataclass
@@ -219,6 +221,29 @@ class DeepVibeIndex:
         if user.exists():
             return user
         return cls.bundled_path() or user
+
+
+class _LegacyRanking(NamedTuple):
+    query: np.ndarray
+    neural_sim: np.ndarray
+    vibe_sim: np.ndarray
+    blended: np.ndarray
+    rows: List[int]
+
+
+def _best_first(scores: np.ndarray, head: int = 4096) -> Iterator[int]:
+    """Yield rows by descending score, exact ties in row order.
+
+    Callers stop after a few hundred rows, so only the head is sorted up front.
+    """
+    rest = np.arange(len(scores))
+    if head < len(scores):
+        cutoff = np.partition(scores, len(scores) - head)[len(scores) - head]
+        above = scores > cutoff
+        top = np.flatnonzero(above)
+        yield from top[np.argsort(-scores[top], kind="stable")].tolist()
+        rest = np.flatnonzero(~above)
+    yield from rest[np.argsort(-scores[rest], kind="stable")].tolist()
 
 
 class DeepVibeRecommender:
@@ -508,7 +533,7 @@ class DeepVibeRecommender:
         query = np.asarray(query, dtype=np.float32)
         if query.shape != (matrix.shape[1],):
             raise ValueError("query dimension does not match compact index")
-        query /= max(float(np.linalg.norm(query)), 1e-9)
+        query = query / max(float(np.linalg.norm(query)), 1e-9)
         scores = np.empty(len(matrix), dtype=np.float32)
         for start in range(0, len(scores), 16384):
             stop = min(start + 16384, len(scores))
@@ -582,19 +607,15 @@ class DeepVibeRecommender:
             # then quality-filtered legacy positions preserve every frozen
             # baseline top-10 hit.  The independent learned tail can add exact
             # songs without an artist cap after that safety boundary.
-            guarded = self.recommend(
-                seed_neural, seed_vibe, n=5, exclude_ids=exclude_ids,
-                exclude_artist=exclude_artist, seed_title=seed_title,
-                diversity=diversity, max_per_artist=max_per_artist,
-                quality_filter=True, genre_rerank=True,
-                seed_artist=seed_artist_context,
+            # Both cut the same candidate list: they differ only in the centroid
+            # rerank and in length.
+            ranking = self._rank_legacy(
+                seed_neural, seed_vibe, 10, exclude_ids or set(), exclude_artist,
+                seed_title, diversity, max_per_artist, True, True,
             )
-            baseline_guardrail = self.recommend(
-                seed_neural, seed_vibe, n=10, exclude_ids=exclude_ids,
-                exclude_artist=exclude_artist, seed_title=seed_title,
-                diversity=diversity, max_per_artist=max_per_artist,
-                quality_filter=True, genre_rerank=False,
-                seed_artist=seed_artist_context,
+            guarded = self._legacy_results(ranking, 5, True, seed_artist_context, 0.25)
+            baseline_guardrail = self._legacy_results(
+                ranking, 10, False, seed_artist_context, 0.25
             )
             tail = self._recommend_dual_tail(
                 np.asarray(seed_sonic), np.asarray(seed_clap),
@@ -658,8 +679,29 @@ class DeepVibeRecommender:
             return self._collapse_recommendation_results(merged, n)
 
         self.last_retrieval_mode = "legacy_no_sonic_seed"
-        exclude_ids = exclude_ids or set()
-        exclude_artist_key = (exclude_artist or "").casefold()
+        ranking = self._rank_legacy(
+            seed_neural, seed_vibe, n, exclude_ids or set(), exclude_artist,
+            seed_title, diversity, max_per_artist, quality_filter, genre_rerank,
+        )
+        return self._legacy_results(
+            ranking, n, genre_rerank, seed_artist_context, genre_gamma
+        )
+
+    def _rank_legacy(
+        self,
+        seed_neural: np.ndarray,
+        seed_vibe: VibeFeatures,
+        n: int,
+        exclude_ids: Set,
+        exclude_artist: Optional[str],
+        seed_title: Optional[str],
+        diversity: float,
+        max_per_artist: int,
+        quality_filter: bool,
+        genre_rerank: bool,
+    ) -> _LegacyRanking:
+        """Score the library and pick candidates, before the centroid rerank."""
+        excluded = artist_pattern(exclude_artist)
 
         qn = seed_neural / (np.linalg.norm(seed_neural) + 1e-9)
         if self._whiten:
@@ -671,8 +713,6 @@ class DeepVibeRecommender:
         # Blend on comparable (z-scored) scales so alpha is meaningful.
         blended = self.alpha * self._zscore(neural_sim) + (1 - self.alpha) * self._zscore(vibe_sim)
         blended = blended - self._version_penalty
-
-        order = np.argsort(blended)[::-1]
 
         # ── Approach 1: pre-filter junk from candidate pool ──────────────────
         qmask = self._qmask if (quality_filter and self._qmask is not None) else None
@@ -686,14 +726,13 @@ class DeepVibeRecommender:
         pool_cap = max(n * 25, 500) if (
             diversity > 0 or max_per_artist or guarded
         ) else (max(n + 50, 100) if self._model_quality_enabled else n)
-        for idx in order:
-            i = int(idx)
+        for i in _best_first(blended):
             tid = int(self.index.track_ids[i])
             if tid in exclude_ids:
                 continue
             title, artist = str(self.index.titles[i]), str(self.index.artists[i])
             akey = artist.casefold()
-            if exclude_artist_key and exclude_artist_key in akey:
+            if excluded and excluded.search(akey):
                 continue
             if qmask is not None and not qmask[i]:
                 continue
@@ -725,13 +764,23 @@ class DeepVibeRecommender:
             self._mmr(cand, blended, select_n, diversity)
             if diversity > 0 else cand[:select_n]
         )
+        return _LegacyRanking(qn, neural_sim, vibe_sim, blended, chosen)
 
+    def _legacy_results(
+        self,
+        ranking: _LegacyRanking,
+        n: int,
+        genre_rerank: bool,
+        seed_artist: str,
+        genre_gamma: float,
+    ) -> List[DeepVibeRecommendation]:
+        qn, neural_sim, vibe_sim, blended, chosen = ranking
         # Guarded centroid rerank: improve the visible top results while freezing
         # the already-retrieved tail.  This preserved every baseline Recall@50
         # hit in the sourced held-out benchmark.
         if genre_rerank and self._centroid_idx is not None and chosen:
             centroid_score = self._centroid_idx.blend_with_genre(
-                blended, seed_artist_context, seed_neural_w=qn, gamma=genre_gamma)
+                blended, seed_artist, seed_neural_w=qn, gamma=genre_gamma)
             boundary = min(20, len(chosen))
             chosen = sorted(
                 chosen[:boundary],
@@ -774,7 +823,9 @@ class DeepVibeRecommender:
             + 0.75 * self._zscore(clap)
         )
         pool_size = min(len(audio_score), _DUAL_TAIL_AUDIO_POOL_SIZE)
-        audio_pool = np.argsort(audio_score)[::-1][:pool_size]
+        audio_pool = np.fromiter(
+            islice(_best_first(audio_score), pool_size), dtype=np.intp
+        )
         score = audio_score.copy()
         score[audio_pool] -= self._version_penalty[audio_pool]
         score[audio_pool] -= self._audio_compatibility_penalty(
@@ -784,17 +835,17 @@ class DeepVibeRecommender:
             0.20 * self._wiki[audio_pool]
             + 0.10 * self._wiki_specific[audio_pool]
         )
-        excluded_artist = (exclude_artist or "").casefold()
+        excluded = artist_pattern(exclude_artist)
         seen_recordings: Set[str] = set()
         rows: List[int] = []
-        for raw in audio_pool[np.argsort(score[audio_pool])[::-1]]:
+        for raw in audio_pool[np.argsort(-score[audio_pool], kind="stable")]:
             row = int(raw)
             if int(self.index.track_ids[row]) in exclude_ids:
                 continue
             title = str(self.index.titles[row])
             artist = str(self.index.artists[row])
             artist_key = artist.casefold()
-            if excluded_artist and excluded_artist in artist_key:
+            if excluded and excluded.search(artist_key):
                 continue
             if self._qmask is not None and not bool(self._qmask[row]):
                 continue
@@ -850,18 +901,17 @@ class DeepVibeRecommender:
         )
         blended = blended - self._version_penalty
         qmask = self._qmask if quality_filter else None
-        excluded_artist = (exclude_artist or "").casefold()
+        excluded = artist_pattern(exclude_artist)
         candidates: List[int] = []
         seen_recordings: Set[str] = set()
         seen_artists: Set[str] = set()
-        for raw in np.argsort(blended)[::-1]:
-            row = int(raw)
+        for row in _best_first(blended):
             if int(self.index.track_ids[row]) in exclude_ids:
                 continue
             title = str(self.index.titles[row])
             artist = str(self.index.artists[row])
             artist_key = artist.casefold()
-            if excluded_artist and excluded_artist in artist_key:
+            if excluded and excluded.search(artist_key):
                 continue
             if qmask is not None and not bool(qmask[row]):
                 continue

@@ -168,8 +168,8 @@ def main(argv: list[str] | None = None) -> None:
         tid, meta = item
         size = 0
         try:
-            if args.save_meta is not None and meta is None:
-                meta = dz.track(tid)
+            if args.save_meta is not None:
+                meta = dz.track(tid) if meta is None else meta
                 with lock, args.save_meta.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(track_row(tid, meta), ensure_ascii=False) + "\n")
                 path = dz.fetch_preview(tid, meta=meta) if meta.get("preview") else None

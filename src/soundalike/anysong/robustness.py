@@ -127,8 +127,10 @@ def main(argv: list[str] | None = None) -> None:
     rowkeys = {name: keys.rows(ix.ids, ix.id_tensor.device) for name, ix in eng.indexes.items()}
     common = sorted(set.intersection(*(set(ix.ids.tolist()) for ix in eng.indexes.values())))
     rng = random.Random(args.seed)
-    pool_ids = [t for t in rng.sample(common, min(len(common), args.n * 3)) if preview_path(args.previews, t).exists()]
-    sample = [t for t in args.ids if t in eng.indexes[args.channels[0]].pos] + pool_ids[:args.n]
+    asked = dict.fromkeys(t for t in args.ids if t in eng.indexes[args.channels[0]].pos)
+    pool_ids = [t for t in rng.sample(common, min(len(common), args.n * 3))
+                if t not in asked and preview_path(args.previews, t).exists()]
+    sample = [*asked, *pool_ids[:args.n]]
     rates = sorted({REGISTRY[ch.model].sr for ch in eng.channels})
     log(f"index {[len(ix) for ix in eng.indexes.values()]} sample={len(sample)} edits={args.edits}")
 

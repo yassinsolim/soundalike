@@ -26,6 +26,12 @@ describe("coreTitle", () => {
     expect(coreTitle("Higher feat. Someone")).toBe("higher");
   });
 
+  test("keeps titles that only look like they credit a guest", () => {
+    expect(coreTitle("Stay With Me")).toBe("stay with me");
+    expect(coreTitle("Left Alone")).toBe("left alone");
+    expect(coreTitle("Higher (with Someone)")).toBe("higher");
+  });
+
   test("never reduces a title to nothing", () => {
     expect(coreTitle("(Interlude)")).toBe("interlude");
   });
@@ -36,6 +42,13 @@ describe("primaryArtist", () => {
     expect(primaryArtist("The Weeknd, Daft Punk")).toBe("the weeknd");
     expect(primaryArtist("Nick Jonas feat. Tinashe")).toBe("nick jonas");
     expect(primaryArtist("Jay-Z & Kanye West")).toBe("jay z");
+  });
+
+  test("does not split inside a name", () => {
+    expect(primaryArtist("Band of Horses")).toBe("band of horses");
+    expect(primaryArtist("Max Richter")).toBe("max richter");
+    expect(primaryArtist("Daft Punk")).toBe("daft punk");
+    expect(primaryArtist("Simon and Garfunkel")).toBe("simon");
   });
 });
 

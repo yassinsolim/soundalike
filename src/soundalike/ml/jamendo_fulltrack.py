@@ -460,7 +460,8 @@ def _parse_descriptive_metadata(path: Path) -> Dict[int, Dict[str, str]]:
     )
     result: Dict[int, Dict[str, str]] = {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        # Not splitlines(): it also breaks at U+2028, U+0085 and others, which a title can hold.
+        lines = path.read_text(encoding="utf-8").removesuffix("\n").split("\n")
     except (OSError, UnicodeDecodeError) as exc:
         raise JamendoValidationError(
             f"cannot read descriptive metadata {path}: {exc}"
@@ -520,7 +521,7 @@ def _parse_licenses(path: Path) -> Dict[str, TrackLicense]:
     result: Dict[str, TrackLicense] = {}
     seen_paths = set()
     for number, block in enumerate(blocks, 1):
-        lines = block.splitlines()
+        lines = block.split("\n")
         if len(lines) != 3:
             raise JamendoValidationError(f"license block {number} must contain three lines")
         relative = safe_relative_path(lines[0])
@@ -548,14 +549,9 @@ def _parse_licenses(path: Path) -> Dict[str, TrackLicense]:
             "www.artlibre.org",
         ):
             raise JamendoValidationError(f"unrecognized license authority for {relative}")
-        lowered = url.casefold()
-        license_slug = next(
-            (
-                part
-                for part in parsed.path.casefold().split("/")
-                if part == "by" or part.startswith("by-")
-            ),
-            "",
+        # Every element counts, in any order: CC 1.0 has by-nd-nc and nc-sa as well as by-nc-nd.
+        elements = (
+            parsed.path.casefold().partition("/licenses/")[2].split("/")[0].split("-")
         )
         if host.endswith("creativecommons.org") and "/licenses/" not in parsed.path:
             raise JamendoValidationError(f"invalid Creative Commons URL for {relative}")
@@ -570,8 +566,8 @@ def _parse_licenses(path: Path) -> Dict[str, TrackLicense]:
             attribution=lines[1],
             name=name,
             url=url,
-            permits_commercial_use="/by-nc" not in lowered,
-            permits_derivatives=not license_slug.endswith("-nd"),
+            permits_commercial_use="nc" not in elements,
+            permits_derivatives="nd" not in elements,
         )
     return result
 

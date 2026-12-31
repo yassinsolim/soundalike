@@ -16,6 +16,7 @@ import {
   canonical,
   strictJsonParse,
 } from "./ratings.js";
+import { createStudyLimiter, RateLimitError } from "../server/rate-limit.js";
 
 export const MAX_SEMANTIC_BODY_BYTES = 256 * 1024;
 export const MAX_SEMANTIC_STORED_BYTES = 300 * 1024;
@@ -453,8 +454,9 @@ async function exists(storage, pathname) {
   }
 }
 
-async function persist(storage, pathname, body) {
+async function persist(storage, pathname, body, reserve) {
   if (await exists(storage, pathname)) return true;
+  const slot = await reserve();
   try {
     await storage.put(pathname, body, {
       access: "private",
@@ -464,6 +466,7 @@ async function persist(storage, pathname, body) {
     });
     return false;
   } catch {
+    slot.release();
     if (await exists(storage, pathname)) return true;
     throw new Error("storage unavailable");
   }
@@ -472,6 +475,7 @@ async function persist(storage, pathname, body) {
 export function createSemanticHandler(
   storage = { head: storageHead, put: storagePut },
 ) {
+  const reserve = createStudyLimiter();
   return async function ratingsSemanticHandler(request, response) {
     if (request.method !== "POST") {
       response.setHeader("Allow", "POST");
@@ -528,8 +532,13 @@ export function createSemanticHandler(
     }
     let duplicate;
     try {
-      duplicate = await persist(storage, pathname, `${canonical(stored)}\n`);
-    } catch {
+      duplicate = await persist(storage, pathname, `${canonical(stored)}\n`, () =>
+        reserve(request, Date.now()));
+    } catch (error) {
+      if (error instanceof RateLimitError) {
+        response.setHeader("Retry-After", String(error.retryAfter));
+        return send(response, 429, { error: "too many requests" });
+      }
       return send(response, 503, { error: "storage unavailable" });
     }
     return send(response, 200, {
