@@ -110,7 +110,8 @@ class DeezerClient:
 
         Returns a dict keyed by Deezer track id (deduplicated). Neighbouring
         artists are used only to *widen the net*; every candidate is still
-        ranked purely by our acoustic analysis downstream.
+        ranked purely by our acoustic analysis downstream. A neighbour that
+        fails to load is skipped rather than failing the whole request.
         """
         pool: Dict[int, DeezerTrack] = {}
         seen_artists: set[int] = set()
@@ -125,6 +126,13 @@ class DeezerClient:
 
         for seed in seeds:
             add_artist(seed.artist_id)
-            for related_id in self.related_artists(seed.artist_id, related_per_seed):
-                add_artist(related_id)
+            try:
+                related = self.related_artists(seed.artist_id, related_per_seed)
+            except (requests.RequestException, RuntimeError):
+                continue
+            for related_id in related:
+                try:
+                    add_artist(related_id)
+                except (requests.RequestException, RuntimeError):
+                    continue
         return pool

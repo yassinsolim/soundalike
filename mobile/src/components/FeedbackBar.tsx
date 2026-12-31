@@ -66,6 +66,7 @@ export function FeedbackBar({
               style={[styles.chip, active && styles.chipActive]}
               accessibilityRole="button"
               accessibilityState={{ selected: active }}
+              disabled={state === "sending"}
               onPress={() => {
                 setSelection(choice.id);
                 setReasons([]);
