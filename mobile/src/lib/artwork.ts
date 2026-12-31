@@ -1,27 +1,49 @@
+import { fetchWithTimeout } from "./api";
+import { RESOLVE_TIMEOUT_MS } from "./config";
+
 const cache = new Map<number, string | null>();
 const nameCache = new Map<string, string | null>();
 const MAX_CACHE = 400;
+const DEEZER_NOT_FOUND = 800;
+
+type DeezerAlbum = { album?: { cover_medium?: unknown } };
+type DeezerReply = DeezerAlbum & {
+  data?: DeezerAlbum[];
+  error?: { code?: number; message?: string };
+};
+
+/** Deezer reports a used-up quota as HTTP 200 with an `error` body. */
+function fetchDeezer(path: string): Promise<DeezerReply> {
+  return fetchWithTimeout(
+    `https://api.deezer.com/${path}`,
+    RESOLVE_TIMEOUT_MS,
+    async (response) => {
+      if (!response.ok) throw new Error(String(response.status));
+      const payload: DeezerReply = await response.json();
+      if (payload?.error && payload.error.code !== DEEZER_NOT_FOUND) {
+        throw new Error(String(payload.error.message ?? "Deezer error"));
+      }
+      return payload;
+    }
+  );
+}
 
 /**
  * Cover art from Deezer's public catalog, matched by the same track ids the
- * recommender already returns. Purely decorative, so failures stay silent.
+ * recommender already returns. Purely decorative, so failures stay silent, and
+ * they are not cached so the next look tries again.
  */
 export async function fetchCover(deezerId: number): Promise<string | null> {
   if (!Number.isFinite(deezerId) || deezerId <= 0) return null;
   if (cache.has(deezerId)) return cache.get(deezerId) ?? null;
   try {
-    const response = await fetch(`https://api.deezer.com/track/${deezerId}`);
-    if (!response.ok) throw new Error(String(response.status));
-    const payload = await response.json();
-    const url =
-      typeof payload?.album?.cover_medium === "string"
-        ? payload.album.cover_medium
-        : null;
+    const payload = await fetchDeezer(`track/${deezerId}`);
+    const cover = payload.album?.cover_medium;
+    const url = typeof cover === "string" ? cover : null;
     if (cache.size >= MAX_CACHE) cache.clear();
     cache.set(deezerId, url);
     return url;
   } catch {
-    cache.set(deezerId, null);
     return null;
   }
 }
@@ -35,20 +57,13 @@ export async function fetchCoverByName(
   const key = `name:${query}`;
   if (nameCache.has(key)) return nameCache.get(key) ?? null;
   try {
-    const response = await fetch(
-      `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=1`
-    );
-    if (!response.ok) throw new Error(String(response.status));
-    const payload = await response.json();
-    const url =
-      typeof payload?.data?.[0]?.album?.cover_medium === "string"
-        ? payload.data[0].album.cover_medium
-        : null;
+    const payload = await fetchDeezer(`search?q=${encodeURIComponent(query)}&limit=1`);
+    const cover = payload.data?.[0]?.album?.cover_medium;
+    const url = typeof cover === "string" ? cover : null;
     if (nameCache.size >= MAX_CACHE) nameCache.clear();
     nameCache.set(key, url);
     return url;
   } catch {
-    nameCache.set(key, null);
     return null;
   }
 }

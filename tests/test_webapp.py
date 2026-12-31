@@ -871,6 +871,120 @@ def test_find_row_prefers_original_over_remix(tmp_path):
     assert recommender.find_row("Treasure", "Bruno Mars") == 1
 
 
+def test_non_latin_songs_are_found_and_never_swapped_for_another_song():
+    from _search import SearchCatalog
+
+    catalog = SearchCatalog(
+        ["怪物", "群青", "키스는 다음에", "☆", "ภูผา", "Lemon", "(Nice Dream)", "(Bones)"],
+        ["YOASOBI", "YOASOBI", "LOONA", "Namasenda", "ศิลปิน", "Still Woozy",
+         "Radiohead", "Radiohead"],
+    )
+
+    assert catalog.find_row("群青", "YOASOBI") == 1
+    assert catalog.find_row("ภูผา", "ศิลปิน") == 4
+    assert catalog.find_row("(Bones)", "Radiohead") == 7
+    # Absent songs and artists are misses, not whichever song had an empty key.
+    assert catalog.find_row("夜に駆ける", "YOASOBI") is None
+    assert catalog.find_row("Группа крови", "Кино") is None
+    assert catalog.find_row("Lemon", "米津玄師") is None
+    assert [hit["row"] for hit in catalog.search("키스는")] == [2]
+    assert [hit["row"] for hit in catalog.search("ศิลปิน")] == [4]
+
+
+def test_search_matches_what_a_phone_keyboard_types():
+    from _search import SearchCatalog
+
+    catalog = SearchCatalog(
+        ["Don't Stop", "Eple", "ガラス"], ["Fleetwood Mac", "Røyksopp", "Band"]
+    )
+
+    assert [hit["row"] for hit in catalog.search("don’t stop")] == [0]
+    assert [hit["row"] for hit in catalog.search("royksopp")] == [1]
+    assert [hit["row"] for hit in catalog.search("カラス")] == []  # another word
+    # Half-width and decomposed kana are the same word.
+    assert [hit["row"] for hit in catalog.search("ｶﾞﾗｽ")] == [2]
+
+
+def test_find_row_does_not_match_inside_a_word():
+    from _search import SearchCatalog
+
+    catalog = SearchCatalog(["Drift", "If I Fell"], ["Steve", "Eve & Friends"])
+
+    assert catalog.find_row("Rif") is None
+    assert catalog.find_row("Drift", "Eve") is None
+    assert catalog.find_row("If", "Eve") == 1
+
+
+def test_best_first_equals_a_full_stable_sort_across_ties():
+    from _reco import _best_first as hosted
+    from soundalike.ml.deepvibe import _best_first as desktop
+
+    scores = np.random.default_rng(3).integers(0, 40, 500).astype(np.float32)
+    expected = np.argsort(-scores, kind="stable").tolist()
+    for head in (1, 7, 100, 499, 500, 9000):
+        assert list(hosted(scores, head)) == expected
+        assert list(desktop(scores, head)) == expected
+
+
+def _post_recommend(monkeypatch, body: bytes):
+    import io
+    import recommend
+
+    class Recommender:
+        track_ids = np.arange(3)
+
+        def recommend(self, row, **_kwargs):
+            return {"ok": True, "row": row}
+
+    monkeypatch.setattr(recommend, "get_recommender", Recommender)
+    request = recommend.handler.__new__(recommend.handler)
+    request.headers = {"Content-Length": str(len(body))}
+    request.rfile = io.BytesIO(body)
+    sent = []
+    request._send = lambda code, response: sent.append((code, response))
+    request.do_POST()
+    return sent
+
+
+@pytest.mark.parametrize("body", [
+    b'{"row": -1}',  # numpy would wrap this to the last song
+    b'{"row": 3}',
+    b'{"row": "x"}',
+    b'[1]',
+    b'{"row": 0, "n": 0}',
+    b'{"row": 0, "n": 1000000}',
+    b'{"row": 0, "alpha": NaN}',
+    b'{"row": 0, "diversity": Infinity}',
+])
+def test_recommend_endpoint_rejects_bad_input(monkeypatch, body):
+    assert [code for code, _ in _post_recommend(monkeypatch, body)] == [400]
+
+
+def test_recommend_endpoint_accepts_a_library_row(monkeypatch):
+    assert _post_recommend(monkeypatch, b'{"row": 2}') == [(200, {"ok": True, "row": 2})]
+
+
+def test_search_errors_are_not_cached(monkeypatch):
+    import io
+    import search
+
+    def broken():
+        raise RuntimeError("catalog unavailable")
+
+    monkeypatch.setattr(search, "get_search_catalog", broken)
+    request = search.handler.__new__(search.handler)
+    request.path = "/api/search?q=Song"
+    request.wfile = io.BytesIO()
+    headers, codes = {}, []
+    request.send_response = codes.append
+    request.send_header = headers.__setitem__
+    request.end_headers = lambda: None
+    request.do_GET()
+
+    assert codes == [500]
+    assert headers["Cache-Control"] == "no-store"
+
+
 def test_hosted_quality_rules_match_desktop_edge_cases():
     from _reco import _TitleQualityFilter
     from soundalike.ml.quality_filter import TitleQualityFilter

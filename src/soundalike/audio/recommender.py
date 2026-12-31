@@ -115,14 +115,17 @@ class AudioSimilarityRecommender:
             pool.setdefault(t.id, t)
         self.progress(f"Analyzing {len(pool)} tracks (cached: {len(self.store)})...")
 
-        with TemporaryDirectory() as tmp:
-            workdir = Path(tmp)
-            analyzed: List[Tuple[DeezerTrack, AcousticFeatures]] = []
-            for track in pool.values():
-                feats = self._analyze_track(track, workdir)
-                if feats is not None:
-                    analyzed.append((track, feats))
-        self.store.save()
+        # Save even when interrupted: each fingerprint cost a download and DSP time.
+        analyzed: List[Tuple[DeezerTrack, AcousticFeatures]] = []
+        try:
+            with TemporaryDirectory() as tmp:
+                workdir = Path(tmp)
+                for track in pool.values():
+                    feats = self._analyze_track(track, workdir)
+                    if feats is not None:
+                        analyzed.append((track, feats))
+        finally:
+            self.store.save()
 
         if len(analyzed) < 2:
             raise RuntimeError("Not enough analyzable tracks to compare.")
@@ -133,6 +136,8 @@ class AudioSimilarityRecommender:
         scaled *= np.sqrt(np.clip(_weight_vector(self.weights), 0.0, None))
 
         seed_rows = [i for i, t in enumerate(tracks) if t.id in seed_ids]
+        if not seed_rows:
+            raise RuntimeError("Could not analyze the preview of any seed song.")
         centroid = scaled[seed_rows].mean(axis=0)
 
         distances = np.linalg.norm(scaled - centroid, axis=1)
