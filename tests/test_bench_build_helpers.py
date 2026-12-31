@@ -50,23 +50,22 @@ def test_isrc_resolution_rejects_wrong_titles_and_wrong_lengths():
     assert cache["A"]["id"] == 1  # the rejected answer is still cached, so the API is not asked twice
 
 
-def test_isrc_resolution_caches_unknown_and_failing_isrcs_separately():
+def test_a_failed_isrc_lookup_is_retried_on_the_next_run():
     class FakeDeezer:
-        def __init__(self):
-            self.calls = []
+        def __init__(self, fail):
+            self.fail, self.calls = fail, []
 
         def track_by_isrc(self, isrc):
             self.calls.append(isrc)
-            if isrc == "X":
-                return {"id": 1, "title": "Right Song", "duration": 180}
-            raise RuntimeError("quota")
+            if self.fail:
+                raise RuntimeError("quota")
+            return {"id": 1, "title": "Right Song", "duration": 180}
 
-    dz = FakeDeezer()
-    with patch.object(bench_build.Deezer, "track_by_isrc", dz.track_by_isrc):
-        first = bench_build._resolve_isrcs(dz, ["X"], "Right Song", 180000, {})
-        second = bench_build._resolve_isrcs(dz, ["X"], "Right Song", 180000, {})
-    assert first == second and first["id"] == 1
-    assert dz.calls == ["X", "X"]  # the cache misses on failure and answers from memory on a hit
+    cache = {}
+    first = bench_build._resolve_isrcs(FakeDeezer(fail=True), ["X"], "Right Song", 180000, cache)
+    assert first is None and cache == {}  # a quota failure is not cached as "no such track"
+    second = bench_build._resolve_isrcs(FakeDeezer(fail=False), ["X"], "Right Song", 180000, cache)
+    assert second["id"] == 1 and cache["X"]["id"] == 1  # the retry this run can succeed
 
 
 def test_isrc_resolution_tolerates_prefix_titles():
@@ -74,6 +73,5 @@ def test_isrc_resolution_tolerates_prefix_titles():
         def track_by_isrc(self, isrc):
             return {"id": 3, "title": "Song (Deluxe Edition)", "duration": 180}
 
-    with patch.object(bench_build.Deezer, "track_by_isrc"):
-        meta = bench_build._resolve_isrcs(FakeDeezer(), ["X"], "Song (Deluxe Edition)", None, {})
-        assert meta["id"] == 3
+    meta = bench_build._resolve_isrcs(FakeDeezer(), ["X"], "Song (Deluxe Edition)", None, {})
+    assert meta["id"] == 3
