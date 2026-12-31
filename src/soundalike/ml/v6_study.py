@@ -310,7 +310,8 @@ def _validate_track(track_id: int, value: object) -> None:
         or isinstance(end, bool)
         or start < 0
         or end <= start
-        or end - start > 20
+        # To the millisecond, as both ends are rounded: 275.636 - 255.636 is a hair above 20.
+        or round(end - start, 3) > 20
         or not isinstance(attribution, Mapping)
         or not all(
             isinstance(attribution.get(field), str) and attribution[field].strip()

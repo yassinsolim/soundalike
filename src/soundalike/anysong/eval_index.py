@@ -141,7 +141,8 @@ def evaluate_indexes(indexes: dict[str, ChannelIndex | TwoStageIndex], queries: 
     for q in queries:
         by_id[q.q].append(q)
     report: dict = {"channels": {}, "coverage": {}}
-    firsts: dict[tuple[int, str], dict[str, int | None]] = defaultdict(dict)
+    # By query, not by track: one track can be a query of several groups in the same split.
+    firsts: dict[tuple[int, int, str], dict[str, int | None]] = defaultdict(dict)
     served: dict[int, dict[str, list[int]]] = defaultdict(dict)
     served_ids: dict[int, dict[str, list[tuple[int, int]]]] = defaultdict(dict)
     served_scores: dict[int, dict[str, list[float]]] = defaultdict(dict)
@@ -175,7 +176,7 @@ def evaluate_indexes(indexes: dict[str, ChannelIndex | TwoStageIndex], queries: 
                         served_ids[t][name] = [(song, tid) for song, tid, _ in scored]
                         served_scores[t][name] = [score for _, _, score in scored]
                         served[t][name] = [song for song, _, _ in scored]
-                for q in by_id[t]:
+                for n, q in enumerate(by_id[t]):
                     key = f"{q.bench}/{q.split}"
                     rr = ix.rank_of(row, q.pos, [t])
                     pkeys = {keys.get(p) for p in q.pos if p != t} - {qkey}
@@ -190,7 +191,7 @@ def evaluate_indexes(indexes: dict[str, ChannelIndex | TwoStageIndex], queries: 
                         cov[key]["same_song_only"] += 1
                     else:
                         cov[key]["no_positive_songs"] += 1
-                    firsts[(t, key)][name] = int(sr[0]) if len(sr) else None
+                    firsts[(t, n, key)][name] = int(sr[0]) if len(sr) else None
             if (s // batch) % 20 == 0:
                 log(f"{name}: {min(s + batch, len(ids))}/{len(ids)} queries")
         report["channels"][name] = {k: {"raw": aggregate(raw[k]), "songs": aggregate(songs[k])}
@@ -198,7 +199,7 @@ def evaluate_indexes(indexes: dict[str, ChannelIndex | TwoStageIndex], queries: 
         report["coverage"][name] = {k: dict(v) for k, v in sorted(cov.items())}
         report.setdefault("secs", {})[name] = round(time.perf_counter() - t0, 1)
     tabs: dict[str, list] = defaultdict(list)
-    for (t, key), per in firsts.items():
+    for (_, _, key), per in firsts.items():
         if len(per) != len(indexes):
             continue
         found = [r for r in per.values() if r is not None]

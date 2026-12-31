@@ -119,6 +119,7 @@ def train_artist(
     targets = ((targets - tmean) / tstd).astype(np.float32)
 
     # Held-out songs (10%) for a same-artist nearest-neighbour probe.
+    torch.manual_seed(seed)  # model init and the torch draws in _gpu_augment
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(X))
     val_idx = perm[: len(X) // 10]
