@@ -3047,10 +3047,13 @@ def test_excerpt_hints_name_the_song_to_leave_out(excerpt_server):
 
 
 @pytest.mark.parametrize("path,data,status", [
-    ("/api/anysong/excerpt", b"", 411),
-    ("/api/anysong/excerpt", b"x" * 600_001, 413),
-    ("/api/anysong/excerpt", b"garbage" * 100, 415),
-    ("/api/anysong/excerpt", b"\x7fELF" + b"\0" * 5000, 415),
+    pytest.param("/api/anysong/excerpt", b"", 411, id="empty-body-411"),
+    # Explicit ids: the default id of a raw bytes body is its repr, and Windows
+    # cannot put an environment variable (pytest's PYTEST_CURRENT_TEST) past
+    # 32767 characters.
+    pytest.param("/api/anysong/excerpt", b"x" * 600_001, 413, id="body-over-max-bytes-413"),
+    pytest.param("/api/anysong/excerpt", b"garbage" * 100, 415, id="unknown-bytes-415"),
+    pytest.param("/api/anysong/excerpt", b"\x7fELF" + b"\0" * 5000, 415, id="elf-magic-415"),
     ("/api/anysong/excerpt", "flac", 415),
     ("/api/anysong/excerpt", "truncated", 422),
     ("/api/anysong/excerpt", "long", 422),
