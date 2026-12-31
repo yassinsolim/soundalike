@@ -292,6 +292,13 @@ def _lookup_key(artist: str, title: str) -> tuple[str, str]:
 
 
 @lru_cache(maxsize=1 << 16)
+def _list_key(artist: str, title: str) -> tuple[str, str]:
+    """``song_key`` for the rows of the lists (``AnySong._view``), remembered: every answer, a cached one too, reads
+    the keys of more than a thousand rows."""
+    return song_key(artist, title)
+
+
+@lru_cache(maxsize=1 << 16)
 def _own_key(artist: str, title: str) -> tuple[str, str]:
     """``_lookup_key`` for the own-song check of the lists (``AnySong._view``), remembered: a song sits in several
     of a seed's lists and in many seeds' lists, and folding its names is most of that check's cost (4 µs a row)."""
@@ -747,6 +754,8 @@ class AnySong:
                             if self.prefetch_previews else None)
         self._prefetching: set[int] = set()
         self._prefetched: dict[int, float] = {}
+        # Requests reading a song's downloaded preview now (``_preview``).
+        self._preview_users: dict[int, int] = {}
 
     def _count(self, kind: str) -> None:
         with self._lock:
@@ -855,18 +864,19 @@ class AnySong:
             pass
         with self._lock:
             self._prefetching.discard(tid)
-            if owned:
+            # Not one that a click is using or has used and deleted by now.
+            if owned and tid not in self._preview_users and self.deezer.preview_path(tid).exists():
                 self._prefetched[tid] = time.monotonic()
 
     def _reap_prefetched(self) -> None:
-        """Delete the files this process fetched ahead that nobody asked for (``_live`` deletes the ones it uses)."""
+        """Delete the files this process fetched ahead that nobody asked for (``_preview`` deletes the used ones)."""
         now = time.monotonic()
         with self._lock:
-            old = [tid for tid, at in self._prefetched.items() if now - at > self.PREFETCH_KEEP_SECONDS]
+            old = [tid for tid, at in self._prefetched.items()
+                   if now - at > self.PREFETCH_KEEP_SECONDS and tid not in self._preview_users]
             for tid in old:
                 del self._prefetched[tid]
-        for tid in old:
-            self.deezer.preview_path(tid).unlink(missing_ok=True)
+                self.deezer.preview_path(tid).unlink(missing_ok=True)
 
     def _catalog_release(self, key: tuple[str, str], version: set[str], tags: frozenset[str]) -> int | None:
         """The indexed release of song ``key`` with the requested version words and content tags, if any."""
@@ -1150,7 +1160,13 @@ class AnySong:
             fut = self._flight.get(key)
             owner = fut is None
             if owner:
-                fut = self._flight[key] = Future()
+                # The first request may have finished since the look at the cache above.
+                res = self.results.get(key)
+                if res is None:
+                    fut = self._flight[key] = Future()
+        if res is not None:
+            self._count("cached")
+            return self._view(res, k, dedupe, cached=True, lang_mode=lang_mode, scene=scene, part=part)
         if not owner:
             try:
                 res = fut.result(timeout=self.follower_timeout)
@@ -1459,6 +1475,30 @@ class AnySong:
         finally:
             self.gpu.release()
 
+    @contextmanager
+    def _preview(self, track_id: int, info: dict) -> Iterator[Path]:
+        """The song's downloaded preview for the length of the block. Requests for one song share the file (two parts
+        of it, or its lists and its dissection); the last one to finish deletes it, unless previews are kept."""
+        with self._lock:
+            self._preview_users[track_id] = self._preview_users.get(track_id, 0) + 1
+        path = None
+        try:
+            try:
+                path = self.deezer.fetch_preview(track_id, info)
+            except RuntimeError as exc:
+                raise ApiError(502, "preview download failed") from exc
+            if path is None:
+                raise ApiError(404, "no preview available for this track")
+            yield path
+        finally:
+            with self._lock:  # deleted under the lock, so that no new user is handed a file about to go
+                self._preview_users[track_id] -= 1
+                if not self._preview_users[track_id]:
+                    del self._preview_users[track_id]
+                    self._prefetched.pop(track_id, None)
+                    if path is not None and not self.keep_previews:
+                        path.unlink(missing_ok=True)
+
     def _live(self, track_id: int, part: Mapping[str, Sequence[int]] | None = None):
         timings: dict[str, float] = {}
         info = self.known.get(track_id)
@@ -1479,36 +1519,28 @@ class AnySong:
             query["artist_id"] = artist_id
             self._start_related(artist_id)
         t = time.perf_counter()
-        try:
-            path = self.deezer.fetch_preview(track_id, info)
-        except RuntimeError as exc:
-            raise ApiError(502, "preview download failed") from exc
-        if path is None:
-            raise ApiError(404, "no preview available for this track")
-        timings["fetch"] = (time.perf_counter() - t) * 1000
         clip22 = excerpt = None
         detect = self.language_detector is not None and self.languages.language(track_id) == "unknown"
-        try:
-            clips, t_decode = self.engine.decode(path)
-            if self.vibe and self.tracker is not None:
-                t = time.perf_counter()
-                try:
-                    clip22 = decode22(path)
-                except Exception:  # noqa: BLE001 - an unknown seed tempo lets every song pass the tempo gate
-                    clip22 = None
-                timings["decode_tempo"] = (time.perf_counter() - t) * 1000
-            if detect:
-                t = time.perf_counter()
-                try:
-                    excerpt = self.language_detector.excerpt(path)
-                except Exception:  # noqa: BLE001 - without a detected language the seed is placed as before
-                    self._detection("failed")
-                timings["decode_language"] = (time.perf_counter() - t) * 1000
-        except Exception as exc:
-            raise ApiError(422, "could not decode the preview") from exc
-        finally:
-            if not self.keep_previews:
-                Path(path).unlink(missing_ok=True)
+        with self._preview(track_id, info) as path:
+            timings["fetch"] = (time.perf_counter() - t) * 1000
+            try:
+                clips, t_decode = self.engine.decode(path)
+                if self.vibe and self.tracker is not None:
+                    t = time.perf_counter()
+                    try:
+                        clip22 = decode22(path)
+                    except Exception:  # noqa: BLE001 - an unknown seed tempo lets every song pass the tempo gate
+                        clip22 = None
+                    timings["decode_tempo"] = (time.perf_counter() - t) * 1000
+                if detect:
+                    t = time.perf_counter()
+                    try:
+                        excerpt = self.language_detector.excerpt(path)
+                    except Exception:  # noqa: BLE001 - without a detected language the seed is placed as before
+                        self._detection("failed")
+                    timings["decode_language"] = (time.perf_counter() - t) * 1000
+            except Exception as exc:
+                raise ApiError(422, "could not decode the preview") from exc
         timings |= t_decode
         raw, timings, t_search, vibe, sonic, detected, consensus = self._search_live(
             query, lambda: self.engine.embed_clips(clips), [track_id], clip22, excerpt, timings, part)
@@ -1734,12 +1766,14 @@ class AnySong:
             self.dissected["live"] += 1
         return row, "live", (time.perf_counter() - t) * 1000
 
-    def _stem_preview(self, track_id: int) -> tuple[Path, bool]:
-        """The song's 30 s preview and whether it is a temporary download."""
+    @contextmanager
+    def _stem_preview(self, track_id: int) -> Iterator[Path]:
+        """The song's 30 s preview for the length of the block: the catalog's file, or a download (``_preview``)."""
         if self.catalog_previews is not None:
             path = self.catalog_previews / f"{track_id % 1000:03d}" / f"{track_id}.mp3"
             if path.is_file():
-                return path, False
+                yield path
+                return
         info = self.known.get(track_id)
         if info is None:
             try:
@@ -1748,26 +1782,18 @@ class AnySong:
                 raise ApiError(502, "track lookup failed") from exc
         if not info or info.get("id") is None:
             raise ApiError(404, "unknown track")
-        try:
-            path = self.deezer.fetch_preview(track_id, info)
-        except RuntimeError as exc:
-            raise ApiError(502, "preview download failed") from exc
-        if path is None:
-            raise ApiError(404, "no preview available for this track")
-        return Path(path), True
+        with self._preview(track_id, info) as path:
+            yield path
 
     def _dissect_live(self, track_id: int) -> dict[str, np.ndarray]:
         if not self.pending.acquire(blocking=False):
             raise ApiError(503, "busy, retry shortly")
         try:
-            path, temporary = self._stem_preview(track_id)
-            try:
-                mixes = stemlib.decode_stereo(path)[None]
-            except Exception as exc:
-                raise ApiError(422, "could not decode the preview") from exc
-            finally:
-                if temporary and not self.keep_previews:
-                    path.unlink(missing_ok=True)
+            with self._stem_preview(track_id) as path:
+                try:
+                    mixes = stemlib.decode_stereo(path)[None]
+                except Exception as exc:
+                    raise ApiError(422, "could not decode the preview") from exc
             try:
                 with self._gpu({}):
                     try:
@@ -1802,7 +1828,7 @@ class AnySong:
                 artist, title = self.meta.get(tid, (None, None))
                 key: Hashable = ("id", tid)
                 if dedupe and title is not None:
-                    key = song_key(artist, title)
+                    key = _list_key(artist, title)
                     if key == qkey or key in order:
                         continue
                     if qown is not None and not (qplain and artist.isascii() and title.isascii()) \
