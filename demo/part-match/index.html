@@ -271,16 +271,19 @@ const ids = items => new Set((items || []).map(x => x.id));
 
 /* ---------- 1. a part of the preview ---------- */
 let song = null, pbuf = null, whole = null, part = null;
+// Answers can come back out of order: one is used only while its number is still the latest.
+let searchRun = 0, partRun = 0;
 const songTime = t => song && song.offset != null ? fmt(song.offset + t) : `${Math.round(t)} s`;
 const pview = new SpanView($("pwave"), {snap: WINDOW, min: WINDOW, max: PREVIEW, label: t => songTime(t),
-                                        onChange: () => { part = null; showPreviewLists(); }});
+                                        onChange: () => { part = null; partRun++; $("pstatus").textContent = ""; showPreviewLists(); }});
 let searchTimer = null;
 $("q").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(search, 300); };
 async function search() {
-  const q = $("q").value.trim();
+  const q = $("q").value.trim(), run = ++searchRun;
   if (!q) { $("hits").innerHTML = ""; return; }
   try {
     const r = await api(`/api/anysong/search?limit=8&q=${encodeURIComponent(q)}`);
+    if (run !== searchRun) return;
     $("hits").innerHTML = "";
     for (const t of r.tracks.filter(t => t.has_preview)) {
       const li = document.createElement("li");
@@ -288,20 +291,27 @@ async function search() {
       li.onclick = () => openSong(t);
       $("hits").appendChild(li);
     }
-  } catch (e) { $("hits").innerHTML = `<li class="warn">${esc(e.message)}</li>`; }
+  } catch (e) { if (run === searchRun) $("hits").innerHTML = `<li class="warn">${esc(e.message)}</li>`; }
 }
 async function openSong(t) {
   stopPlaying();
-  song = {...t, offset: null}; whole = part = null; pbuf = null;
+  clearTimeout(searchTimer); searchRun++; partRun++;
+  const mine = song = {...t, offset: null}; whole = part = null; pbuf = null;
   $("hits").innerHTML = ""; $("song").hidden = false;
   $("songName").textContent = `${t.artist} – ${t.title}`;
   $("songInfo").textContent = t.duration ? `${fmt(t.duration)} long` : "";
   $("heard").textContent = "Loading the preview…"; $("pstatus").textContent = "";
   renderList($("wholeList"), []); renderList($("partList"), []);
+  let buffer;
   try {
     const bytes = await (await fetch(`/preview?id=${t.id}`)).arrayBuffer();
-    pbuf = await ctx().decodeAudioData(bytes);
-  } catch { $("heard").innerHTML = '<span class="warn">Could not load this preview.</span>'; return; }
+    buffer = await ctx().decodeAudioData(bytes);
+  } catch {
+    if (song === mine) $("heard").innerHTML = '<span class="warn">Could not load this preview.</span>';
+    return;
+  }
+  if (song !== mine) return;
+  pbuf = buffer; part = null; partRun++;
   pview.load(pbuf, PREVIEW, [10, 20]);  // previews run 29.99 s: the timeline is the engine's 30 s all the same
   loadWhole();
 }
@@ -314,13 +324,13 @@ function describeHeard(q) {
   pview.draw();
 }
 async function loadWhole() {
-  const id = song.id;
+  const mine = song;
   $("pstatus").textContent = "Ranking the whole preview…";
   try {
-    const r = await api(`/api/anysong/similar?id=${id}&k=20`);
-    if (!song || song.id !== id) return;
+    const r = await api(`/api/anysong/similar?id=${mine.id}&k=20`);
+    if (song !== mine) return;
     whole = r; describeHeard(r.query); $("pstatus").textContent = ""; showPreviewLists();
-  } catch (e) { $("pstatus").innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
+  } catch (e) { if (song === mine) $("pstatus").innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
 }
 function showPreviewLists() {
   const name = $("plist").value, [a, b] = pview.span;
@@ -338,23 +348,24 @@ $("pplay").onclick = () => pbuf && play(pbuf, pview.span[0], pview.span[1], t =>
 $("pplayAll").onclick = () => pbuf && play(pbuf, 0, Math.min(PREVIEW, pbuf.duration), t => pview.tick(t));
 $("pgo").onclick = async () => {
   if (!song) return;
-  const [a, b] = pview.span, id = song.id;
+  const [a, b] = pview.span, run = ++partRun;
   $("pstatus").textContent = "Ranking this part…";
   try {
-    const r = await api(`/api/anysong/similar?id=${id}&k=20&part=${Math.round(a)}-${Math.round(b)}`);
-    if (!song || song.id !== id) return;
+    const r = await api(`/api/anysong/similar?id=${song.id}&k=20&part=${Math.round(a)}-${Math.round(b)}`);
+    if (run !== partRun) return;
     part = r; $("pstatus").textContent = `${Math.round(r.timings_ms.total)} ms${r.cached ? " (cached)" : ""}`; showPreviewLists();
-  } catch (e) { $("pstatus").innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
+  } catch (e) { if (run === partRun) $("pstatus").innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
 };
 
 /* ---------- excerpts: shared by "Use my audio" and "Listen" ---------- */
-async function sendExcerpt(blob, hints, box, status, what) {
+async function sendExcerpt(blob, hints, box, status, what, wanted = () => true) {
   status.textContent = `Sending ${(blob.size / 1e6).toFixed(1)} MB…`;
   const p = new URLSearchParams({k: "20"});
   if (hints?.artist) p.set("artist", hints.artist);
   if (hints?.title) p.set("title", hints.title);
   try {
     const r = await api(`/api/anysong/excerpt?${p}`, {method: "POST", headers: {"Content-Type": "audio/wav"}, body: blob});
+    if (!wanted()) return;
     status.textContent = `${Math.round(r.timings_ms.total)} ms`;
     const q = r.query, found = q.identified;
     box.hidden = false;
@@ -365,11 +376,11 @@ async function sendExcerpt(blob, hints, box, status, what) {
       `<div class="cols"><div><h2>Best matches</h2><ol class="list" data-l="main"></ol></div><div><h2>Sounds like</h2><ol class="list" data-l="sounds"></ol></div></div>`;
     for (const ol of box.querySelectorAll("ol")) renderList(ol, r.results[ol.dataset.l]);
     return r;
-  } catch (e) { status.innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
+  } catch (e) { if (wanted()) status.innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
 }
 
 /* ---------- 2. use my audio ---------- */
-let fbuf = null;
+let fbuf = null, fileRun = 0;  // fileRun: as searchRun, for the open file and the part sent from it
 const fview = new SpanView($("fwave"), {snap: 0, min: 5, max: 30, label: t => fmt(t), onChange: showFileSpan});
 function showFileSpan() {
   const [a, b] = fview.span;
@@ -377,10 +388,15 @@ function showFileSpan() {
 }
 async function openFile(file) {
   stopPlaying();
+  const run = ++fileRun;
+  fbuf = null;
   $("fstatus").textContent = "Decoding…"; $("fileBox").hidden = false; $("fres").hidden = true;
   $("fileName").textContent = file.name;
-  try { fbuf = await ctx().decodeAudioData(await file.arrayBuffer()); }
-  catch { $("fstatus").innerHTML = '<span class="warn">This browser cannot decode that file.</span>'; return; }
+  let buffer;
+  try { buffer = await ctx().decodeAudioData(await file.arrayBuffer()); }
+  catch { if (run === fileRun) $("fstatus").innerHTML = '<span class="warn">This browser cannot decode that file.</span>'; return; }
+  if (run !== fileRun) return;
+  fbuf = buffer;
   $("fileInfo").textContent = `${fmt(fbuf.duration)} long, ${fbuf.sampleRate} Hz`;
   const len = Math.min(+$("flen").value, fbuf.duration), start = Math.max(0, Math.min(fbuf.duration - len, fbuf.duration * 0.3));
   fview.load(fbuf, fbuf.duration, [start, start + len]); showFileSpan(); $("fstatus").textContent = "";
@@ -397,8 +413,9 @@ $("fgo").onclick = async () => {
   if (!fbuf) return;
   const [a, b] = fview.span;
   if (b - a < 5) { $("fstatus").innerHTML = '<span class="warn">Select at least 5 seconds.</span>'; return; }
+  const run = ++fileRun;
   await sendExcerpt(await wavOf(fbuf, a, b), {artist: $("fartist").value.trim(), title: $("ftitle").value.trim()},
-                    $("fres"), $("fstatus"), `${fmt(a)} – ${fmt(b)} of your file`);
+                    $("fres"), $("fstatus"), `${fmt(a)} – ${fmt(b)} of your file`, () => run === fileRun);
 };
 
 /* ---------- 3. listen ---------- */
