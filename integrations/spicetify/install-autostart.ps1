@@ -83,6 +83,13 @@ if ($Action -eq "Uninstall") {
     exit 0
 }
 
+# Windows PowerShell 5.1 turns redirected stderr into a terminating error while the preference is "Stop", so one
+# warning, or a Python without the packages, would end the script instead of moving on to the next candidate.
+function Test-SoundalikeImports([string]$Python) {
+    $ErrorActionPreference = "Continue"
+    & $Python -c "import librosa, soundalike.cli, torch, torchaudio" 2>&1
+}
+
 $candidates = [System.Collections.Generic.List[string]]::new()
 if ($PythonPath) {
     $candidates.Add($PythonPath)
@@ -114,7 +121,7 @@ try {
             $validationFailures.Add("$candidate does not exist")
             continue
         }
-        $validation = & $candidate -c "import librosa, soundalike.cli, torch, torchaudio" 2>&1
+        $validation = Test-SoundalikeImports $candidate
         if ($LASTEXITCODE -eq 0) {
             $selectedPython = (Resolve-Path $candidate).Path
             break

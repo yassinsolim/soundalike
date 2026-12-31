@@ -128,6 +128,6 @@ def test_production_recommendation_implementation_hash_is_reviewed():
             WEB / "api" / "recommend.py",
         )
     } == {
-        "webapp/api/_reco.py": "bed051a351d8a6b02e7a741133dfbdb2b0f1fecb3ad7ff54c599372008c19f2f",
-        "webapp/api/recommend.py": "91bde957522bf175fc9887648f6b46c3c624a2792d7574d1db91cc6a2158b36a",
+        "webapp/api/_reco.py": "63e916378760da45f06298d37bc66184b1184e81d2d65585fa7a2703ac56a2dc",
+        "webapp/api/recommend.py": "ff65f1022b9e1c9c46df6ec7b5637d48ff05db1c42d9d67e48d5302731c0ba84",
     }

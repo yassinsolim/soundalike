@@ -349,6 +349,7 @@ def build_study(
             for position, track in enumerate(reserve_tracks)
         }
         pools = {}
+        construction_failures: Counter[str] = Counter()
         all_ids = set(seed_ids)
         for seed_id in seed_ids:
             seed_position = reserve_position[seed_id]
@@ -373,8 +374,17 @@ def build_study(
                 ):
                     continue
                 eligible_positions.append(position)
-            if len(eligible_positions) < RANKING_DEPTH:
-                raise V5StudyError("seed lacks enough strict-compatible candidates")
+            # _choose_seeds only discounts the seed's own artist; dropping every
+            # seed artist here can leave a small language short, so skip that seed.
+            eligible_artists = {
+                int(reserve_tracks[position].artist_id)
+                for position in eligible_positions
+            }
+            if len(eligible_artists) < RANKING_DEPTH:
+                construction_failures[
+                    "seed lacks enough strict-compatible candidates"
+                ] += 1
+                continue
             eligible = np.asarray(eligible_positions, dtype=np.int64)
             similarities = (
                 reserve_globals[eligible] @ reserve_globals[seed_position]
@@ -410,8 +420,7 @@ def build_study(
             for position, track_id in enumerate(ordered_ids)
         }
         ranking_rows = []
-        for seed_id in seed_ids:
-            pool_ids = pools[seed_id]
+        for seed_id, pool_ids in pools.items():
             candidate_rows = np.asarray(
                 [store_row[track_id] for track_id in pool_ids], dtype=np.int64
             )
@@ -519,7 +528,6 @@ def build_study(
     used_candidates: set[int] = set()
     used_candidate_artists: set[int] = set()
     blocked_seeds = set(seed_ids)
-    construction_failures: Counter[str] = Counter()
     for row in ranking_rows:
         try:
             candidates, origins, selected_for = _select_candidates(

@@ -40,7 +40,13 @@ function sendJson(response, status, body) {
 }
 
 createServer(async (request, response) => {
-  const url = new URL(request.url, "http://localhost");
+  let url;
+  try {
+    url = new URL(request.url, "http://localhost");
+  } catch { // "//" and friends; thrown out of this async handler it would end the process
+    response.statusCode = 400;
+    return response.end("bad request");
+  }
   const destination = rewrites.get(url.pathname);
   if (destination) {
     const query = url.searchParams.toString();

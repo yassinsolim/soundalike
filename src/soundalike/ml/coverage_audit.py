@@ -121,7 +121,7 @@ def _json_index_artists(index: Mapping[str, Any]) -> List[str]:
         if not isinstance(entry, dict):
             raise CoverageAuditError(f"index.entries[{position}] must be an object")
         artist = entry.get("artist")
-        if not isinstance(artist, str) or not normalize_artist_name(artist):
+        if not isinstance(artist, str) or not artist.strip():
             raise CoverageAuditError(f"index.entries[{position}].artist must be a non-empty string")
         artists.append(artist)
     return artists

@@ -9,6 +9,8 @@ User=partfetch
 Group=partfetch
 EnvironmentFile=/etc/soundalike/part-fetch.env
 WorkingDirectory=/opt/soundalike-part-fetch
+# A download that was killed midway leaves its temporary folder in the cache.
+ExecStartPre=-/usr/bin/find /var/cache/soundalike-part-fetch -mindepth 1 -maxdepth 1 -type d -name "download-*" -exec rm -rf {} +
 # PART_FETCH_HOST (this host's LAN address) and PART_FETCH_ENGINE (the engine's URL) are set in the env file above,
 # like the engine unit's ANYSONG_HOST, so no address is kept in the repository.
 ExecStart=/opt/soundalike-part-fetch/venv/bin/python server.py --host ${PART_FETCH_HOST} --port 8791 \

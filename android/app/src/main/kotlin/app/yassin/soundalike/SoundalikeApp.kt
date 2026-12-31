@@ -2,6 +2,7 @@ package app.yassin.soundalike
 
 import android.app.Application
 import android.content.Context
+import android.content.res.Configuration
 import app.yassin.soundalike.core.DeezerCatalog
 import app.yassin.soundalike.core.Http
 import app.yassin.soundalike.core.SoundalikeClient
@@ -27,6 +28,11 @@ class SoundalikeApp : Application() {
         history = History(this)
         PlayingNotification.createChannel(this)
         Shortcuts.publish(this)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        FloatingButton.screenChanged(this)
     }
 }
 

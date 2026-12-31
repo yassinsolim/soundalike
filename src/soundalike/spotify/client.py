@@ -1,13 +1,15 @@
 """Thin Spotify Web API client.
 
 Only uses endpoints that remain available to new apps after the 2024-11-27
-lockdown: user library / top / recently-played, artists, search, and playlist
-creation. It deliberately does NOT touch Recommendations or Audio Features
-(both removed for new apps) — similarity comes from our own engine + Last.fm.
+lockdown and the February 2026 changes: user library / top / recently-played,
+search, and playlist creation. It deliberately does NOT touch Recommendations or
+Audio Features (both removed for new apps) — similarity comes from our own
+engine + Last.fm.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Dict, List, Optional
 
@@ -16,18 +18,32 @@ import requests
 from .auth import SpotifyAuth
 
 API_BASE = "https://api.spotify.com/v1"
+MAX_RATE_LIMIT_RETRIES = 3
+MAX_RATE_LIMIT_WAIT = 30.0  # seconds; a longer penalty is reported, not slept through
 
 
 class SpotifyAPIError(RuntimeError):
     """A Spotify Web API request failed with a helpful, user-facing message."""
 
 
+def _retry_after(response: requests.Response) -> float:
+    """Seconds Spotify asked us to wait, or 1 when the header is unusable."""
+    try:
+        wait = float(response.headers.get("Retry-After", "1"))
+    except ValueError:
+        return 1.0
+    return wait if math.isfinite(wait) and wait >= 0 else 1.0
+
+
 def _describe_http_error(response: requests.Response) -> str:
     status = response.status_code
     try:
-        message = response.json().get("error", {}).get("message", "")
+        body = response.json()
     except ValueError:
         message = (response.text or "").strip()
+    else:
+        error = body.get("error") if isinstance(body, dict) else None
+        message = error.get("message", "") if isinstance(error, dict) else (error or "")
     detail = f"Spotify API {status}" + (f": {message}" if message else "")
 
     if status == 403:
@@ -40,6 +56,11 @@ def _describe_http_error(response: requests.Response) -> str:
         )
     elif status == 401:
         detail += "\nYour session expired. Run `soundalike login` again."
+    elif status == 429:
+        detail += (
+            f"\nSpotify is rate limiting this app. Try again in "
+            f"{math.ceil(_retry_after(response))} seconds."
+        )
     return detail
 
 
@@ -65,23 +86,26 @@ class SpotifyClient:
     # --------------------------------------------------------------- transport
     def _request(self, method: str, path: str, **kwargs) -> requests.Response:
         url = path if path.startswith("http") else f"{API_BASE}{path}"
-        for attempt in range(4):
+        rate_limit_retries = 0
+        refreshed = False
+        while True:
             token = self.auth.get_valid_token()
-            headers = kwargs.pop("headers", {})
-            headers["Authorization"] = f"Bearer {token.access_token}"
+            headers = {"Authorization": f"Bearer {token.access_token}"}
             response = self.session.request(method, url, headers=headers, timeout=30, **kwargs)
 
-            if response.status_code == 429:  # rate limited
-                wait = int(response.headers.get("Retry-After", "1")) + 1
-                time.sleep(min(wait, 30))
-                continue
-            if response.status_code == 401 and attempt == 0:  # token just expired
+            if response.status_code == 401 and not refreshed:  # token just expired
+                refreshed = True
                 self.auth.refresh(token)
                 continue
+            if response.status_code == 429 and rate_limit_retries < MAX_RATE_LIMIT_RETRIES:
+                wait = _retry_after(response)
+                if wait <= MAX_RATE_LIMIT_WAIT:
+                    rate_limit_retries += 1
+                    time.sleep(wait + 1)
+                    continue
             if not response.ok:
                 raise SpotifyAPIError(_describe_http_error(response))
             return response
-        raise SpotifyAPIError(_describe_http_error(response))
 
     def _get(self, path: str, params: Optional[dict] = None) -> dict:
         return self._request("GET", path, params=params).json()
@@ -121,17 +145,6 @@ class SpotifyClient:
             "/me/player/recently-played", {}, limit, item_key="track"
         )
 
-    def artist_genres(self, artist_ids: List[str]) -> Dict[str, List[str]]:
-        genres: Dict[str, List[str]] = {}
-        unique = [a for a in dict.fromkeys(artist_ids) if a]
-        for start in range(0, len(unique), 50):
-            batch = unique[start : start + 50]
-            data = self._get("/artists", params={"ids": ",".join(batch)})
-            for artist in data.get("artists", []) or []:
-                if artist:
-                    genres[artist["id"]] = artist.get("genres", [])
-        return genres
-
     # ---------------------------------------------------------------- search
     def search_track(self, title: str, artist: Optional[str] = None) -> Optional[Dict[str, str]]:
         query = f"track:{title}"
@@ -145,16 +158,15 @@ class SpotifyClient:
     def create_playlist(
         self, name: str, track_uris: List[str], description: str = "", public: bool = False
     ) -> dict:
-        user_id = self.current_user()["id"]
         playlist = self._request(
             "POST",
-            f"/users/{user_id}/playlists",
+            "/me/playlists",
             json={"name": name, "description": description, "public": public},
         ).json()
         for start in range(0, len(track_uris), 100):
             self._request(
                 "POST",
-                f"/playlists/{playlist['id']}/tracks",
+                f"/playlists/{playlist['id']}/items",
                 json={"uris": track_uris[start : start + 100]},
             )
         return playlist

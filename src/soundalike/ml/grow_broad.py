@@ -37,7 +37,7 @@ import numpy as np
 import requests
 
 from ..audio.previews import DeezerClient, DeezerTrack
-from ..audio.vibe import vibe_from_file
+from ..audio.vibe import vibe_from_signal
 from .coverage_audit import CoverageAuditError, load_targeted_crawl_plan
 from .spec_cache import SpecCache, _artist_id
 from .spectrogram import SpectrogramConfig, _fit_frames, load_audio, log_mel_full
@@ -410,32 +410,48 @@ def harvest_targeted_to_cache(
             progress(f"Artist not found: {item['artist']}")
             continue
         try:
-            for track in client.artist_top_tracks(artist_id, tracks):
+            # The artist's top tracks are the ones most likely cached already, so
+            # ask for those on top of the missing ones.
+            added = 0
+            for track in client.artist_top_tracks(artist_id, item["observed"] + tracks):
+                if added == tracks:
+                    break
                 if track.has_preview and not cache.has(track.id) and track.id not in candidates:
                     candidates[track.id] = track
+                    added += 1
         except ApiCallBudgetExceeded:
             raise
         except Exception as exc:  # noqa: BLE001
             progress(f"Track lookup failed for {item['artist']}: {exc}")
     todo = list(candidates.values())[:max_tracks]
 
-    with TemporaryDirectory() as tmp:
-        workdir = Path(tmp)
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(
-                _process_candidate,
-                track,
-                SpectrogramConfig(),
-                workdir,
-                api_session,
-            )
-                       for track in todo]
-            for future in as_completed(futures):
-                result = future.result()
-                if result is not None:
-                    track, spec, vibe = result
-                    cache.add(track.id, track.title, track.artist, spec, vibe)
-    cache.save(cache_path)
+    budget_error = None
+    try:
+        with TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(
+                    _process_candidate,
+                    track,
+                    SpectrogramConfig(),
+                    workdir,
+                    api_session,
+                )
+                           for track in todo]
+                for future in as_completed(futures):
+                    try:
+                        result = future.result()
+                    except ApiCallBudgetExceeded as exc:
+                        budget_error = exc
+                        continue
+                    if result is not None:
+                        track, spec, vibe = result
+                        cache.add(track.id, track.title, track.artist, spec, vibe)
+    finally:
+        # Retries can use up the budget early; keep the tracks already fetched.
+        cache.save(cache_path)
+    if budget_error is not None:
+        raise budget_error
     progress(
         f"Targeted crawl complete after {api_session.used}/{max_api_calls} "
         f"Deezer API calls. Cache now {len(cache)} tracks -> {cache_path}"
@@ -512,7 +528,7 @@ def _process_candidate(
         dest.write_bytes(content)
         y = load_audio(dest, cfg.sample_rate)
         spec = _fit_frames(log_mel_full(y, cfg), cfg.target_frames)
-        vfeat = vibe_from_file(str(dest))
+        vfeat = vibe_from_signal(y, cfg.sample_rate)
         return track, spec, vfeat.vector()
     except Exception:  # noqa: BLE001
         return None
@@ -574,8 +590,12 @@ def harvest_broad_to_cache(
                 progress(f"  scanned {i}/{len(artist_ids)} artists -> {len(pool)} candidates")
         candidates = list(pool.values())
         np.random.default_rng(seed).shuffle(candidates)  # genre-diverse ordering
-        _save_candidates(cand_path, candidates)
-        progress(f"Saved {len(candidates)} candidates -> {cand_path}")
+        if candidates:
+            _save_candidates(cand_path, candidates)
+            progress(f"Saved {len(candidates)} candidates -> {cand_path}")
+        else:
+            # An empty sidecar would make every later run skip gathering.
+            progress("No candidates gathered (network down?); not saving a sidecar.")
 
     # Only what's not already cached.
     todo = [t for t in candidates if not cache.has(t.id)]

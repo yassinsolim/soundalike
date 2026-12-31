@@ -839,7 +839,8 @@ def _track_record(
         },
         "title": track.title,
         "artist": track.artist_name,
-        "album": track.album_name,
+        # The loader allows an empty album name; the pack and its page need some text.
+        "album": track.album_name if track.album_name.strip() else "Unknown album",
         "jamendo_url": track.jamendo_url.replace("http://", "https://", 1),
         "audio": {
             "url": audio_url,

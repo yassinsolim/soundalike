@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GOAL = ROOT / ".goals" / "human-quality-recommendations"
 V16 = GOAL / "protocol-v16-hosted-human-development"
 V17 = GOAL / "protocol-v17-submission-human-development"
-DEPLOY = ROOT / "webapp" / "evaluate"
+DEPLOY = ROOT / "webapp" / "evaluate-v1"
 LOCKED_AT = "2026-07-14T04:20:17.197000+00:00"
 EXPECTED_V16_FILES = {
     "protocol-v16.json": "2936b184c86e83f0080f6a7c3956860d57d93f802cc066baebde4444041ffdcd",
@@ -25,6 +25,9 @@ EXPECTED_V16_FILES = {
 }
 EXPECTED_V16_EVALUATOR = (
     "f49a190692d3d8e169a594644d1b646ed6f81da084fc55062e5ab554501bc884"
+)
+EXPECTED_V17_EVALUATOR = (
+    "b6445a1400e0b92a7187e895ec22e8301e53abcc73f9974ceb13436fecc9f537"
 )
 SIGNING_IDENTITY = "soundalike-human-eval-v17"
 SIGNING_NAMESPACE = "soundalike-human-eval-v17"
@@ -204,9 +207,10 @@ def build() -> None:
         actual = file_digest(V16 / name)
         if actual != expected:
             raise RuntimeError(f"v16 audit changed: {name} is {actual}")
-    v16_evaluator = (
-        ROOT / "webapp" / "evaluate" / "index.html"
-    )  # v17 now occupies this path.
+    # Before anything is written: a different page would be signed as v17 with a new key.
+    evaluator_sha = file_digest(DEPLOY / "index.html")
+    if evaluator_sha != EXPECTED_V17_EVALUATOR:
+        raise RuntimeError(f"v17 evaluator changed: index.html is {evaluator_sha}")
     predecessor_evaluator = json.loads(
         (V16 / "state.json").read_text(encoding="utf-8")
     )["evaluator_sha256"]
@@ -216,7 +220,6 @@ def build() -> None:
     old_protocol = json.loads((V16 / "protocol-v16.json").read_text(encoding="utf-8"))
     old_lists = json.loads((V16 / "served-lists-v16.json").read_text(encoding="utf-8"))
     old_state = json.loads((V16 / "state.json").read_text(encoding="utf-8"))
-    evaluator_sha = file_digest(v16_evaluator)
 
     V17.mkdir(parents=True, exist_ok=True)
     for name in ("collector_allowed_signers", "collector_signer.pub"):
