@@ -38,6 +38,7 @@ MAX_TRACK_SECONDS = 1200
 MIN_PART_SECONDS, MAX_PART_SECONDS = 10, 30
 CACHE_SECONDS = 3600
 NEW_SOURCES_PER_HOUR = 40
+NEW_SOURCES_PER_CLIENT_HOUR = 10  # of those, for one client
 MAX_SOURCE_BYTES = 300 * 2**20
 VERIFY_PEAK = 0.5
 DURATION_TOLERANCE_S = 2.0
@@ -126,11 +127,13 @@ def encode_part(source: Path, start: float, end: float, output: Path) -> dict:
 
 _downloads: dict[Path, Future] = {}  # recordings being downloaded now, by their place in the cache
 _downloads_lock = threading.Lock()
+_client_fetches: list[tuple[float, str]] = []  # when and for whom; in memory only, so no address is written to disk
 
 
-def cached_download(cache: Path, key: str, download) -> Path:
-    """One-hour cache of whole recordings; each new one is booked against a rolling hourly budget. Requests for a
-    recording that is being downloaded wait for that download and share its outcome."""
+def cached_download(cache: Path, key: str, download, client: str | None = None) -> Path:
+    """One-hour cache of whole recordings; each new one is booked against a rolling hourly budget, of which one
+    ``client`` gets a share. Requests for a recording that is being downloaded wait for that download and share its
+    outcome."""
     cache.mkdir(parents=True, exist_ok=True)
     now = time.time()
     for old in cache.glob("*.audio"):
@@ -146,11 +149,18 @@ def cached_download(cache: Path, key: str, download) -> Path:
         fut = _downloads.get(dest)
         owner = fut is None
         if owner:
+            # Refused before others can wait for this download: the share is this client's alone.
+            _client_fetches[:] = [kept for kept in _client_fetches if kept[0] > now - 3600]
+            if client and sum(who == client for _, who in _client_fetches) >= NEW_SOURCES_PER_CLIENT_HOUR:
+                raise PartError(429, "too many new recordings fetched for you this hour, try again later")
             fut = _downloads[dest] = Future()
     if not owner:
         return fut.result()
     try:
         _book_download(cache, now)
+        if client:
+            with _downloads_lock:
+                _client_fetches.append((now, client))
         with tempfile.TemporaryDirectory(prefix="download-", dir=cache) as tmp:
             downloaded = download(Path(tmp))
             probe(downloaded)
@@ -256,12 +266,12 @@ OTHER_VERSION = re.compile(r"\b(cover|live|remix|karaoke|instrumental|sped\s*up|
 
 
 def resolve(query: str, preview: np.ndarray, cache: Path, duration: float | None, navidrome: Navidrome | None,
-            ) -> tuple[Path, dict]:
+            client: str | None = None) -> tuple[Path, dict]:
     """A recording of the song that is the catalog's preview: the music library's first, then YouTube's. A
     search hit counts as verified when its length is within two seconds of ``duration`` and the preview is found in
     it. When no hit verifies, the first YouTube hit of the right length whose title names no other version (live,
     cover, remix...) is used, marked ``verified: false``: Deezer's master of a song is often not the one on YouTube,
-    and the part is then cut from another master of the same song."""
+    and the part is then cut from another master of the same song. New recordings count against ``client``."""
     rejected: list[dict] = []
     unmatched: list[tuple[Path, dict]] = []
 
@@ -288,7 +298,7 @@ def resolve(query: str, preview: np.ndarray, cache: Path, duration: float | None
                 continue
             try:
                 path = cached_download(cache, "navidrome:" + navidrome.url + ":" + song["id"],
-                                       lambda tmp, song=song: navidrome.download(song["id"], tmp))
+                                       lambda tmp, song=song: navidrome.download(song["id"], tmp), client)
                 # Not the library's id or title: an answer must not tell anyone what the library holds.
                 return verify(path, {"source": "library"})
             except (ValueError, OSError, urllib.error.URLError) as exc:
@@ -316,7 +326,7 @@ def resolve(query: str, preview: np.ndarray, cache: Path, duration: float | None
                 return Path(ydl.prepare_filename(info))
 
         try:
-            path = cached_download(cache, "youtube:" + video_id, download)
+            path = cached_download(cache, "youtube:" + video_id, download, client)
             return verify(path, {"source": "youtube", "id": video_id, "title": entry.get("title")})
         except (ValueError, OSError, yt_dlp.utils.DownloadError) as exc:
             rejected.append({"source": "youtube", "id": video_id, "reason": str(exc)[:200]})

@@ -110,15 +110,16 @@ class Service:
         self.prefetch_slot = threading.BoundedSemaphore(1)
         self.lock = threading.Lock()
 
-    def _finder(self, track_id: int):
-        """The search for a song's recording, and whether its recording is known already (no preview needed)."""
+    def _finder(self, track_id: int, client: str):
+        """The search for a song's recording, and whether its recording is known already (no preview needed). What it
+        downloads counts against ``client``."""
         with self.lock:
             kept = self.choices.get(track_id)
         if kept and self.clock() - kept[0] < partfetch.CACHE_SECONDS and kept[1].exists():
             return (lambda *args: (kept[1], kept[2])), True
 
         def find(*args):
-            found = partfetch.resolve(*args)
+            found = partfetch.resolve(*args, client_key(client))
             with self.lock:
                 self.choices[track_id] = (self.clock(), found[0], found[1])
                 if len(self.choices) > 512:
@@ -127,10 +128,10 @@ class Service:
 
         return find, False
 
-    def _prefetch(self, track_id: int, track: dict) -> None:
+    def _prefetch(self, track_id: int, track: dict, client: str) -> None:
         """Start finding the recording of a song whose timeline a client is about to show, so the first part it
         asks for is cut from audio already here instead of waiting for the searches and the download."""
-        finder, known = self._finder(track_id)
+        finder, known = self._finder(track_id, client)
         with self.lock:
             if known or track_id in self.prefetching or not self.prefetch_slot.acquire(blocking=False):
                 return
@@ -179,7 +180,7 @@ class Service:
             duration = track.get("duration")
             if not isinstance(duration, int) or duration <= 0 or not track.get("title"):
                 raise PartError(404, "the song's length is unknown")
-            self._prefetch(track_id, track)
+            self._prefetch(track_id, track, client)
             return 200, {"ok": True, "duration": duration, "min_s": partfetch.MIN_PART_SECONDS,
                          "max_s": partfetch.MAX_PART_SECONDS}
         start, end = _number(params, "start", 0, partfetch.MAX_TRACK_SECONDS), \
@@ -194,7 +195,7 @@ class Service:
         if not self.active.acquire(blocking=False):
             raise PartError(503, "busy, retry shortly")
         try:
-            finder, known = self._finder(track_id)
+            finder, known = self._finder(track_id, client)
             wav, meta = self.make(track_id, start, end, self.cache, self.navidrome, lookup=self._track, finder=finder,
                                   **({"preview_fetcher": None} if known else {}))
             started = self.clock()
