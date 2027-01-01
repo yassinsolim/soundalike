@@ -24,6 +24,13 @@ def _project_2d(embeddings: np.ndarray, seed: int = 0) -> np.ndarray:
     except Exception:  # noqa: BLE001 - UMAP optional / may not be installed
         from sklearn.decomposition import PCA
 
+        n = len(embeddings)
+        if n <= 2:
+            # PCA cannot produce two components from fewer samples; pad with a
+            # second zeroed column so a single point still gets coordinates.
+            padded = np.zeros((n, 2), dtype=float)
+            padded[:, 0] = embeddings[:, 0]
+            return padded
         return PCA(n_components=2, random_state=seed).fit_transform(embeddings)
 
 
