@@ -384,6 +384,33 @@ def test_an_expired_recording_another_request_just_deleted_is_no_error(tmp_path,
     assert partfetch.cached_download(tmp_path, "youtube:a", lambda tmp: 1 / 0) == kept
 
 
+def test_one_listener_cannot_use_up_the_hour_of_the_others(tmp_path, monkeypatch):
+    monkeypatch.setattr(partfetch, "probe", lambda path: {})
+    monkeypatch.setattr(partfetch, "_client_fetches", [])
+
+    def download(tmp):
+        (tmp / "a").write_bytes(b"audio")
+        return tmp / "a"
+
+    def find(query, preview, cache, duration, navidrome, client=None):
+        return partfetch.cached_download(cache, "youtube:" + query, download, client), {}
+
+    monkeypatch.setattr(partfetch, "resolve", find)
+    now = [0.0]
+    svc = server.Service("http://engine", tmp_path, None, clock=lambda: now[0], background=lambda run: run(),
+                         lookup=lambda i: {"id": i, "title": str(i), "duration": 200},
+                         find=lambda track, cache, navidrome, finder: finder(track["title"], None, cache, 200.0, None))
+    for i in range(45):
+        now[0] += 2
+        svc.part(f"id={i + 1}&info=1", f"2001:db8::{i + 1:x}")  # one IPv6 network
+    assert len(list(tmp_path.glob("*.audio"))) == partfetch.NEW_SOURCES_PER_CLIENT_HOUR
+    with pytest.raises(PartError) as err:
+        find("new", None, tmp_path, 200.0, None, server.client_key("2001:db8::1"))
+    assert err.value.status == 429
+    svc.part("id=100&info=1", "203.0.113.7")
+    assert len(list(tmp_path.glob("*.audio"))) == partfetch.NEW_SOURCES_PER_CLIENT_HOUR + 1
+
+
 def _youtube(monkeypatch, tmp_path, hits, peaks):
     """A fake YouTube: ``hits`` are (id, length, title) search results; ``peaks`` maps id to its verification score."""
     import sys
@@ -407,7 +434,7 @@ def _youtube(monkeypatch, tmp_path, hits, peaks):
 
     module = types.SimpleNamespace(YoutubeDL=YoutubeDL, utils=types.SimpleNamespace(DownloadError=DownloadError))
     monkeypatch.setitem(sys.modules, "yt_dlp", module)
-    monkeypatch.setattr(partfetch, "cached_download", lambda cache, key, download: tmp_path / key.split(":")[1])
+    monkeypatch.setattr(partfetch, "cached_download", lambda cache, key, download, client: tmp_path / key.split(":")[1])
     monkeypatch.setattr(partfetch, "load8", lambda path: path.name)
     monkeypatch.setattr(partfetch, "align", lambda source, preview: {"peak": peaks[source], "preview_offset_s": 0.0})
 
